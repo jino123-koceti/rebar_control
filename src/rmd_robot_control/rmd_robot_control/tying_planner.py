@@ -70,11 +70,11 @@ import rclpy
 import yaml
 from geometry_msgs.msg import Point
 from rclpy.node import Node
-from std_msgs.msg import Empty, Int32, String
+from std_msgs.msg import Empty, Float32, Int32, String
 from rebar_base_interfaces.msg import SafetyState
 from rebar_base_interfaces.msg import RebarGrid
 
-from .axis_config import envelope_violation, load_envelope, pose_label
+from .axis_config import envelope_violation, load_envelope, load_pose_id, pose_label
 
 NAN = float('nan')
 
@@ -85,16 +85,18 @@ MODEL = os.path.expanduser(
 class Plan:
     """계획된 한 점. 자세와 스테이지 좌표가 짝지어져 있어야 의미가 있다."""
 
-    __slots__ = ('idx', 'pose', 'xyz', 'cam', 'why', 'state')
+    __slots__ = ('idx', 'pose', 'xyz', 'cam', 'why', 'state', 'gun')
 
     def __init__(self, idx, pose, xyz, cam, why):
         self.idx, self.pose, self.xyz, self.cam, self.why = idx, pose, xyz, cam, why
         self.state = '대기'
+        self.gun = None              # diag_mode: 이 점의 건각 (None = 자세 각도 그대로)
 
     def as_dict(self):
         return {'idx': self.idx, 'pose': self.pose,
                 'stage_mm': [round(v, 1) for v in self.xyz],
-                'why': self.why, 'state': self.state}
+                'why': self.why, 'state': self.state,
+                'gun': None if self.gun is None else round(self.gun, 3)}
 
 
 class TyingPlanner(Node):
@@ -149,6 +151,15 @@ class TyingPlanner(Node):
         # 다음 웨이포인트에 도착하면 곧바로 검출·결속으로 들어갈 수 있게
         # 1번 자세·X 뺀 상태로 끝낸다 (사용자 지정, 2026-10-04).
         self.declare_parameter('park_pose', 1)
+        # ── 배근 대각 결속 (2026-11-18) ─────────────────────────────────────────
+        #   켜면 계획한 각 점의 건각을 **집게가 배근 대각**이 되도록 자세 각도에서 조금 옮기고
+        #   (`/rebar/grid_info` 의 배근 방향, crossing_detector `local_refine`), 그 건각에서 같은 공구 끝을
+        #   묶는 스테이지 좌표를 기구학(`tool_kinematics`)으로 다시 낸다. 자세는 그대로라 작업영역·회전
+        #   안전창도 그대로다. 보정이 `diag_max_dev_deg` 를 넘거나 범위 밖이면 그 점은 자세 각도 그대로.
+        self.declare_parameter('diag_mode', False)
+        self.declare_parameter('diag_max_dev_deg', 1.4)
+        self.declare_parameter('grid_info_max_age_sec', 20.0)
+        self.declare_parameter('tool', '')               # '' = tool_kinematics.yaml 의 active
         self.detect_x = float(self.get_parameter('detect_x_mm').value)
         self.detect_y = float(self.get_parameter('detect_y_mm').value)
         self.park_pose = int(self.get_parameter('park_pose').value)
@@ -165,6 +176,7 @@ class TyingPlanner(Node):
         self.detect_pub = self.create_publisher(Empty, '/rebar/detect', 10)
         self.pose_pub = self.create_publisher(Int32, '/tying/goal_pose', 10)
         self.goal_pub = self.create_publisher(Point, '/tying/goal', 10)
+        self.gun_pub = self.create_publisher(Float32, '/tying/goal_gun', 10)
         self.abort_pub = self.create_publisher(Empty, '/tying/abort', 10)
         self.status_pub = self.create_publisher(String, '/plan/status', 10)
 
@@ -174,6 +186,8 @@ class TyingPlanner(Node):
         self.seq = None               # /tying/status 최신 JSON
         self.safety = None
         self.create_subscription(RebarGrid, '/rebar/crossings', self._on_grid, 10)
+        self.grid_info, self.grid_info_t = None, 0.0
+        self.create_subscription(String, '/rebar/grid_info', self._on_grid_info, 10)
         self.create_subscription(String, '/tying/status', self._on_seq, 10)
         self.create_subscription(SafetyState, '/safety/state', self._on_safety, 1)
         self.create_subscription(String, '/stage/status', self._on_stage, 10)
@@ -310,11 +324,70 @@ class TyingPlanner(Node):
             return self._do_detect()
         self._do_run()
 
-    def _send_seq(self, x, y, pose, z=None):
-        """`tying_sequence` 에 목표를 보낸다. 자세가 **먼저** 가야 한다."""
+    def _on_grid_info(self, msg):
+        try:
+            self.grid_info, self.grid_info_t = json.loads(msg.data), time.time()
+        except ValueError:
+            pass
+
+    def _bar_angle_stage(self):
+        """최근 `/rebar/grid_info` 의 배근 방향 → 스테이지 X 기준 각 (−45~45°). 없거나 묵었으면 None."""
+        gi = self.grid_info
+        age = time.time() - self.grid_info_t
+        if not gi or not gi.get('ok') or 'dir1_cam' not in gi \
+                or age > float(self.get_parameter('grid_info_max_age_sec').value):
+            return None, f'grid_info 없음/묵음 ({age:.0f}s)'
+        A = self.model.get(1, (None,))[0] if self.model else None
+        if A is None:
+            return None, '1번 자세 모델 없음'
+        v = np.asarray(A)[:2, :] @ np.asarray(gi['dir1_cam'], float)
+        ang = math.degrees(math.atan2(v[1], v[0]))
+        return ((ang + 45.0) % 90.0) - 45.0, ''
+
+    def _apply_diag(self):
+        """계획한 점마다 건각을 배근 대각으로 옮기고 스테이지 좌표를 다시 낸다 (diag_mode)."""
+        if not bool(self.get_parameter('diag_mode').value) or not self.plans:
+            return
+        bar, why = self._bar_angle_stage()
+        if bar is None:
+            self.get_logger().warning(f'[diag] 배근 방향을 모른다 — 자세 각도 그대로 ({why})')
+            return
+        try:
+            from .tool_kinematics import ToolKinematics
+            kin = ToolKinematics.load(str(self.get_parameter('tool').value) or None)
+        except Exception as e:
+            self.get_logger().error(f'[diag] 공구 기구학을 못 읽었다 — 자세 각도 그대로 ({e})')
+            return
+        poses = (load_pose_id('yaw') or {}).get('poses') or {}
+        lim = float(self.get_parameter('diag_max_dev_deg').value)
+        n = 0
+        for p in self.plans:
+            gp = (poses.get(p.pose) or {}).get('gun')
+            if gp is None:
+                continue
+            g = kin.diag_gun(bar, gp)
+            if abs(g - gp) > lim:
+                p.why += f' · 대각 건각 {g:+.2f}° 는 자세에서 {g - gp:+.2f}° (한도 밖 — 자세 각도)'
+                continue
+            X2, Y2 = kin.stage_for_gun(p.xyz[0], p.xyz[1], gp, g)
+            bad = envelope_violation(self.env, p.pose, {'x': X2, 'y': Y2})
+            if bad:
+                p.why += f' · 대각 좌표가 범위 밖 — 자세 각도 ({bad})'
+                continue
+            dxy = math.hypot(X2 - p.xyz[0], Y2 - p.xyz[1])
+            p.xyz = (float(X2), float(Y2), p.xyz[2])
+            p.gun = float(g)
+            p.why += f' · 대각 건각 {g:+.2f}° ({g - gp:+.2f}°, 이탈 {kin.diag_dev_deg(gp, bar):+.1f}°→0, XY {dxy:.1f}mm)'
+            n += 1
+        self.get_logger().info(f'[diag] 배근 {bar:+.2f}° (스테이지 X 기준), 공구 {kin.name} — {n}/{len(self.plans)}점 대각 건각 적용')
+
+    def _send_seq(self, x, y, pose, z=None, gun=None):
+        """`tying_sequence` 에 목표를 보낸다. 자세(·건각)가 **먼저** 가야 한다."""
         self._sent = time.time()
         self._seq_seen = False
         self._goal0 = (self.seq or {}).get('goals')
+        if gun is not None:
+            self.gun_pub.publish(Float32(data=float(gun)))
         self.pose_pub.publish(Int32(data=int(pose)))
         self.goal_pub.publish(Point(
             x=float(x), y=float(y),
@@ -425,6 +498,7 @@ class TyingPlanner(Node):
                 f'검출이 카메라 좌표가 아니다 ({self.grid.error_message}) — '
                 f'검출 노드의 transform_yaml 을 비워라. 변환은 이 노드가 한다')
         self.plans = self._build(self.grid.detections)
+        self._apply_diag()
         if not self.plans:
             return self._fail(
                 f'검출 {len(self.grid.detections)}개 중 도달 가능한 점이 없다')
@@ -662,7 +736,7 @@ class TyingPlanner(Node):
                 self.detail = '/tying/status 를 기다린다 — tying_sequence 가 떠 있는가'
                 return
             return self._send_seq(p.xyz[0], p.xyz[1], p.pose,
-                                  p.xyz[2] if self.send_z else None)
+                                  p.xyz[2] if self.send_z else None, gun=p.gun)
         r = self._seq_state()
         if r == 'stuck':
             p.state = '시퀀스가 시작하지 않았다'

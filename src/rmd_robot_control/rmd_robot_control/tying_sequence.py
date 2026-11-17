@@ -89,6 +89,7 @@ class Step(Enum):
     Z_CLEAR = 'z_clear'        # Z 를 안전높이로 (회전·이동 전)
     RETRACT = 'retract'        # XY 를 회전 안전창 안으로
     ROTATE = 'rotate'          # yaw 를 목표 자세로
+    FINE_YAW = 'fine_yaw'      # 자세 안에서 건각 미세 조정 (배근 대각, /tying/goal_gun)
     MOVE_XY = 'move_xy'        # 결속 지점으로
     Z_DOWN = 'z_down'          # 결속 깊이로 하강
     FIRE = 'fire'              # 결속건 작동
@@ -147,6 +148,17 @@ class TyingSequence(Node):
         # 작업영역 안에 사람이 있을 수 있다. 꺼져 있으면 단계는 지나가되
         # 모터로는 아무것도 보내지 않는다 (시연 전 예행연습이 그 상태다).
         self.declare_parameter('gun_enabled', False)
+        # ── 배근 대각 건각 (2026-11-18, `/tying/goal_gun`) ───────────────────────
+        #   상위(tying_planner diag_mode)가 자세 대신 **건각**을 줄 수 있다. 자세(가장 가까운 1~4번)로
+        #   먼저 돌리고 그 안에서 `/stage/yaw_deg` 로 미세 조정한다 — 작업영역·회전 안전창은 그 자세의
+        #   것을 그대로 쓴다. 그래서 **자세에서 이만큼 안쪽**만 받는다 (자세 판별 허용 1.5° 보다 작게:
+        #   돌린 뒤에도 stage_node 가 같은 자세로 알아본다). 대각 보정량은 실측 −0.1~+1.1° 였다.
+        self.declare_parameter('diag_max_dev_deg', 1.4)
+        self.declare_parameter('yaw_fine_tol_deg', 0.1)
+        # 회전 높이 — 회전(자세 변경·미세 조정) 전에 Z 를 올릴 높이. NaN 이면 z_safe_mm (지금과 같음).
+        #   공구 끝이 높은 공구(RB441T: Z=0 에서 상부근 위 ~66mm)는 0 까지 안 올려도 된다 — 동시 동작
+        #   1단계에서 상하 이동을 줄이는 데 쓴다. 복귀(z 없는 목표)는 항상 z_safe_mm 까지 올린다.
+        self.declare_parameter('z_rot_mm', NAN)
         self.declare_parameter('gun_topic', '/motor_0/vel')
         self.declare_parameter('gun_speed', 1.0)     # Pololu Float32 -1.0~1.0
         # ⚠⚠ [2026-11-06] Z 상승과 XY 후퇴를 **겹친다.**
@@ -190,6 +202,7 @@ class TyingSequence(Node):
 
         self.goal_pub = self.create_publisher(Point, '/stage/goal', 10)
         self.yaw_pub = self.create_publisher(Int32, '/stage/yaw_pose', 10)
+        self.yaw_deg_pub = self.create_publisher(Float32, '/stage/yaw_deg', 10)
         self.stop_pub = self.create_publisher(Empty, '/stage/stop', 10)
         self.status_pub = self.create_publisher(String, '/tying/status', 10)
         self.gun_pub = self.create_publisher(
@@ -206,6 +219,9 @@ class TyingSequence(Node):
         # 사분면 규칙으로 직접 고른다 (손으로 한 점 보낼 때의 경로다).
         self.create_subscription(Int32, '/tying/goal_pose',
                                  self._on_goal_pose, 10)
+        # 건각 지정 (배근 대각). 자세보다 먼저 와도 되고, 목표보다는 먼저 와야 한다.
+        self.create_subscription(Float32, '/tying/goal_gun',
+                                 lambda m: setattr(self, 'asked_gun', float(m.data)), 10)
         self.create_subscription(Empty, '/tying/abort',
                                  lambda m: self._fail('중단 명령'), 10)
 
@@ -214,6 +230,8 @@ class TyingSequence(Node):
         self.goal_z = None           # 결속 깊이 mm (None = Z 단계 안 함)
         self.want_pose = None
         self.asked_pose = None       # /tying/goal_pose 로 지정된 자세
+        self.asked_gun = None        # /tying/goal_gun 으로 지정된 건각 (이 목표 한 번만)
+        self.want_gun = None         # 이번 목표의 건각 (None = 자세 각도 그대로)
         self._fire_t = 0.0           # 결속건 하위단계 시작 시각
         self._fire_phase = 0
         self._z_sent = False         # 이 목표에서 Z 하강을 이미 보냈는가
@@ -282,6 +300,11 @@ class TyingSequence(Node):
         #   이 값은 **배근 높이가 바뀌면 같이 바뀐다.** 현장에서 맞춰야 한다.
         self.z_clear = float(g('z_clear_mm').value)
         self.z_safe = float(g('z_safe_mm').value)
+        self.diag_max = float(g('diag_max_dev_deg').value)
+        self.yaw_tol = float(g('yaw_fine_tol_deg').value)
+        zr = float(g('z_rot_mm').value)
+        self.z_rot = self.z_safe if math.isnan(zr) else min(zr, self.z_safe)
+        self.want_gun = None
         if math.isnan(msg.x) or math.isnan(msg.y):
             return self._reject('결속 지점은 X·Y 가 둘 다 있어야 한다')
         z = float(msg.z) if not math.isnan(msg.z) else self.z_tie_default
@@ -427,6 +450,14 @@ class TyingSequence(Node):
         if bad:
             return self._reject(f'{why} 인데 그 자세로 닿지 않는다 — {bad}')
         self.want_pose = want
+        if self.asked_gun is not None:
+            gp = self.pose_id['poses'][want]['gun']
+            ag, self.asked_gun = self.asked_gun, None          # 지정은 이 목표 한 번만
+            if abs(ag - gp) > self.diag_max:
+                return self._reject(f'건각 {ag:+.2f}° 는 {pose_label(want)}({gp:+.2f}°)에서 '
+                                    f'{ag - gp:+.2f}° — 허용 ±{self.diag_max:.1f}° 밖이다')
+            self.want_gun = ag
+            why += f', 건각 {ag:+.2f}° (자세에서 {ag - gp:+.2f}°)'
         # ⚠ **Z 를 먼저 올린다.** 회전도 XY 이동도 건이 내려간 상태로 하면
         #   철근을 긁는다. 작업영역 검사는 X·Y 뿐이라 이것을 코드가 지켜야 한다.
         if self._needs_z_clear():
@@ -454,7 +485,8 @@ class TyingSequence(Node):
         if self._pose() is None:
             need = self.z_safe
         else:
-            need = (self.z_safe if self.want_pose != self._pose() else self.z_clear)
+            need = (self._z_hold() if (self.want_pose != self._pose() or self._fine_needed())
+                    else self.z_clear)
         return z < need - self.z_tol
 
     def _after_z_clear(self, why):
@@ -463,7 +495,9 @@ class TyingSequence(Node):
             self._z_before_pose = False
             return self._enter(Step.PRECHECK, f'{why} — Z 올림 완료, 자세 판정 다시')
         if self.want_pose == self._pose():
-            # 자세가 그대로면 후퇴도 회전도 필요 없다
+            # 자세가 그대로면 후퇴도 회전도 필요 없다 (건각 미세 조정만 있을 수 있다)
+            if self._fine_needed():
+                return self._enter(Step.FINE_YAW, f'{why} (자세 유지) → 건각 {self.want_gun:+.2f}° 로 미세 조정')
             return self._enter(Step.MOVE_XY, f'{why} (자세 유지) → 바로 이동')
         return self._enter(Step.RETRACT, f'{why} — 회전 전 XY 후퇴')
 
@@ -475,8 +509,19 @@ class TyingSequence(Node):
         cur = self._z()
         return cur is not None and abs(cur - z) <= self.z_tol
 
+    def _z_hold(self):
+        """회전 전 Z 높이 — 결속 목표면 z_rot(기본 = z_safe), 복귀(z 없는 목표)는 z_safe."""
+        return self.z_rot if self.goal_z is not None else self.z_safe
+
+    def _gun(self):
+        return (self.stage or {}).get('gun_deg')
+
+    def _fine_needed(self):
+        g = self._gun()
+        return self.want_gun is not None and (g is None or abs(g - self.want_gun) > self.yaw_tol)
+
     def _do_z_clear(self):
-        if self._z_arrived(self.z_safe):
+        if self._z_arrived(self._z_hold()):
             return self._after_z_clear('Z 안전높이 확보')
         # **벗어난 높이를 지나면 기다리지 않는다.** Z 는 계속 올라가고, 다음
         #   단계의 XY 목표가 `stage_node` 에서 합쳐진다. 근거는 위 파라미터 주석.
@@ -487,8 +532,8 @@ class TyingSequence(Node):
         if self._stage_busy():
             return
         if time.time() - self._sent > 1.0:
-            self._send_z(self.z_safe)
-            self.detail = f'Z 를 {self.z_safe:.0f}mm 로 올리는 중'
+            self._send_z(self._z_hold())
+            self.detail = f'Z 를 {self._z_hold():.0f}mm 로 올리는 중'
 
     def _pick_pose(self, cur):
         """지정이 없을 때 쓸 자세. **지금 자세로 닿으면 바꾸지 않는다.**
@@ -617,6 +662,8 @@ class TyingSequence(Node):
         #     그만큼 길어진다. 안 내려가면 점 타임아웃으로 넘어가니 실패 양상은
         #     지금과 같고, 성공할 때만 더 정확해진다.
         if self._pose() == self.want_pose and not self._yaw_turning():
+            if self._fine_needed():
+                return self._enter(Step.FINE_YAW, f'{pose_label(self.want_pose)} 도착 → 건각 {self.want_gun:+.2f}° 로 미세 조정')
             return self._enter(Step.MOVE_XY,
                                f'{pose_label(self.want_pose)} 도착 → 결속 지점으로')
         if self._stage_busy() and not self._yaw_turning():
@@ -655,6 +702,22 @@ class TyingSequence(Node):
                         Point(x=tgt['x'], y=tgt['y'], z=NAN))
                     self.detail = (f'{pose_label(self.want_pose)}로 회전 중 — '
                                    f"XY 도 함께 ({tgt['x']:.0f}, {tgt['y']:.0f})")
+
+    def _do_fine_yaw(self):
+        """자세 안에서 건각을 미세 조정한다 (`/stage/yaw_deg`). Z 는 이미 회전 높이다.
+
+        ⚠ stage_node 는 이동 중 회전 명령을 거부한다 — 멈춘 뒤에 보낸다 (`_do_rotate` 와 같다).
+        도착 판정은 stage_node 의 `gun_deg`(멀티턴 기준점) 로 한다.
+        """
+        g = self._gun()
+        if g is not None and abs(g - self.want_gun) <= self.yaw_tol and not self._yaw_turning():
+            return self._enter(Step.MOVE_XY, f'건각 {g:+.2f}° 도착 → 결속 지점으로')
+        if self._stage_busy() or self._yaw_turning():
+            return
+        if time.time() - self._sent > 1.5:
+            self._sent = time.time()
+            self.yaw_deg_pub.publish(Float32(data=float(self.want_gun)))
+            self.detail = f'건각 → {self.want_gun:+.2f}° 미세 조정 중 (지금 {g})'
 
     def _yaw_turning(self):
         return bool((self.stage or {}).get('yaw_moving'))
@@ -754,8 +817,8 @@ class TyingSequence(Node):
             return self._finish(
                 f'x={x:.1f} y={y:.1f}mm z={z:.1f}mm (빠져나옴)')
         if time.time() - self._sent > 1.0:
-            self._send_z(self.z_safe)
-            self.detail = f'Z 를 {self.z_safe:.0f}mm 로 올리는 중'
+            self._send_z(self._z_hold())
+            self.detail = f'Z 를 {self._z_hold():.0f}mm 로 올리는 중'
 
     # ---- 발행 --------------------------------------------------------------
     def _publish(self):
@@ -768,6 +831,8 @@ class TyingSequence(Node):
             'pose_want': self.want_pose,
             'current_mm': {'x': x, 'y': y, 'z': self._z()},
             'gun_enabled': self.gun_on,
+            'want_gun': self.want_gun,
+            'gun_now': self._gun(),
             'goals': self.goals,          # 늘었으면 내 목표가 접수된 것이다
             'detail': self.detail,
         }, ensure_ascii=False)))
