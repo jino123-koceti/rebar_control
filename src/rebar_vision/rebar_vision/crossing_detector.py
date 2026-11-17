@@ -178,6 +178,18 @@ class CrossingDetector(Node):
 
         self.pub = self.create_publisher(RebarGrid, '/rebar/crossings', 10)
         self.status_pub = self.create_publisher(String, '/rebar/detector_status', 10)
+        # ── 국소 깊이 보정 + 배근 방향 (2026-11-18, `grid_refine.py`) ──────────────
+        #   `local_refine`      : 계산하고 `/rebar/grid_info`(JSON) 로 **기록만** 한다 (좌표 그대로)
+        #   `local_refine_apply`: 보정 좌표를 `/rebar/crossings` 에 쓴다 (보정량이 한도 안일 때만)
+        #   ⚠ 둘 다 기본 꺼짐 — 끄면 이 기능이 없던 때와 똑같다. 정답 대비 정확도는 아직 미검증.
+        #   배근 방향(`dir1_cam`)은 `tying_planner` 의 `diag_mode` 가 집게를 배근 대각에 맞추는 데 쓴다.
+        self.declare_parameter('local_refine', False)
+        self.declare_parameter('local_refine_apply', False)
+        self.declare_parameter('local_refine_max_mm', 8.0)    # 이보다 많이 옮기면 RF-DETR 값 유지 (이중 배근 등)
+        self.declare_parameter('local_refine_radius_mm', 60.0)
+        self.declare_parameter('refine_band_mm', [135.0, 190.0])   # 데크 위 상부근 높이 띠 (실측 167~173)
+        self.declare_parameter('refine_roi_u', [260, 1020])        # 컬러 화소 열 범위 — 좌우 프레임 레일 제외
+        self.grid_info_pub = self.create_publisher(String, '/rebar/grid_info', 10)
 
         self.R, self.t = None, None
         self._load_transform(str(g('transform_yaml').value))
@@ -383,6 +395,22 @@ class CrossingDetector(Node):
         out.grid_cols = 0
         out.total_detected = min(255, total)
         fx, fy, cx, cy = self.K
+        # ── 국소 깊이 보정 준비 (켜져 있을 때만) ───────────────────────────────
+        refine_on = bool(g('local_refine').value)
+        refine_apply = refine_on and bool(g('local_refine_apply').value)
+        fm, fm_why, grid_rows = None, '', []
+        if refine_on:
+            t_fm = time.time()
+            try:
+                from rebar_vision.grid_refine import frame_model
+                band = [float(x) for x in g('refine_band_mm').value]
+                roi = [int(x) for x in g('refine_roi_u').value]
+                Kd = (fx * scale[0], fy * scale[1], cx * scale[0], cy * scale[1])
+                fm, fm_why = frame_model(np.asarray(dimg, np.float32), Kd, band=tuple(band),
+                                         roi_u=(roi[0] * scale[0], roi[1] * scale[0]))
+            except Exception as e:                       # 보정이 검출을 막으면 안 된다
+                fm, fm_why = None, f'예외 {type(e).__name__}: {e}'
+            t_fm = time.time() - t_fm
         dets = []
         for u, v, name, conf in merged:
             ui, vi = int(round(u)), int(round(v))
@@ -394,6 +422,21 @@ class CrossingDetector(Node):
             #   X 를 맞추는 정보가 사실상 깊이에 들어 있다. 빼면 LOO 가
             #   12.0 → 20.2mm 로 나빠졌다 (짝 47개, 다섯 모델 비교).
             p = np.array([(u - cx) * z / fx, (v - cy) * z / fy, z], dtype=float)
+            if fm is not None:
+                try:
+                    from rebar_vision.grid_refine import refine
+                    r = refine(fm, p, r_local=float(g('local_refine_radius_mm').value))
+                except Exception:
+                    r = None
+                mv = None if r is None else float(np.linalg.norm(r - p))
+                used = bool(refine_apply and r is not None
+                            and mv <= float(g('local_refine_max_mm').value))
+                grid_rows.append({'u': ui, 'v': vi, 'conf': round(float(conf), 3),
+                                  'raw': [round(float(x), 2) for x in p],
+                                  'ref': None if r is None else [round(float(x), 2) for x in r],
+                                  'move_mm': None if mv is None else round(mv, 2), 'applied': used})
+                if used:
+                    p = np.asarray(r, dtype=float)
             if self.R is not None:
                 p = self.R @ p + self.t
             d = RebarDetection()
@@ -404,6 +447,22 @@ class CrossingDetector(Node):
             d.camera_id = 0
             dets.append(d)
 
+        if refine_on:
+            import json as _json
+            info = {'ok': fm is not None, 'why': fm_why, 'frame': 'camera', 'apply': refine_apply,
+                    't_frame_ms': round(t_fm * 1000, 1), 'crossings': grid_rows}
+            if fm is not None:
+                info.update({'dir1_cam': [round(float(x), 5) for x in fm['dir1']],
+                             'normal_cam': [round(float(x), 5) for x in fm['n']],
+                             'deck_h_mm': round(fm['hb'], 1), 'n_lines': fm['n_lines'],
+                             'spread_deg': round(fm['spread'], 3)})
+            self.grid_info_pub.publish(String(data=_json.dumps(info, ensure_ascii=False)))
+            mvs = [r['move_mm'] for r in grid_rows if r['move_mm'] is not None]
+            self.get_logger().info(
+                f"국소 보정 {'적용' if refine_apply else '기록만'} — "
+                + (f"{len(mvs)}/{len(grid_rows)}점, 이동 중앙 {np.median(mvs):.1f}mm, "
+                   f"상부근 데크 위 {fm['hb']:.0f}mm, 프레임 {t_fm * 1000:.0f}ms" if fm is not None and mvs
+                   else f"실패: {fm_why}"))
         n_depth_ok = len(dets)
         dets = self._layer_filter(dets, dimg, scale)
         n_layer_ok = len(dets)
