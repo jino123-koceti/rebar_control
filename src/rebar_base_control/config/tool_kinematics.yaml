@@ -1,0 +1,29 @@
+# 결속건 공구 끝 기구학 (rmd_robot_control/tool_kinematics.py) — 2026-11-18 추가
+#
+# 좌표 (mm) — 로봇 프레임은 CAD 기준 (x 앞, y 왼쪽). 스테이지 X = 로봇 +x, 스테이지 Y = 로봇 −y.
+#   공구 끝 xy = YAW_AXIS + R(헤드각)·(TIP − YAW_AXIS) + (X, Y_CAD − Y)
+#   헤드각 [deg] = k_yaw × (건각 − gun_cad)
+#   집게 축(두 집게를 잇는 선)의 방향 = jaw_axis_cad_deg + 헤드각   (로봇 프레임)
+# 실제로 쓰는 것은 **차이**뿐이다 — 1번 자세 캘리(stage_camera.yaml)로 공구 끝을 정하고,
+#   다른 건각에서의 스테이지 좌표 = 그 공구 끝을 유지하는 X·Y. 그래서 tip−yaw 벡터와 k_yaw 만 중요하다.
+#
+# ⚠ rb611t 값은 2026-11-17 실장비 4자세 캘리 b 에 맞춤 (잔차 최대 2.2mm, 시뮬 scripts/rebar_robot/tool_kinematics.py).
+# ⚠ rb441t 는 CAD(시뮬) 형상 기준 **추정** — 공구를 바꾸면 캘리 재수집 후 tools/calib/fit_tool_kinematics.py 로 다시 맞출 것.
+active: rb611t
+tools:
+  rb611t:
+    yaw_axis: [-151.0, -76.5]
+    tip: [-203.6, -135.3]
+    y_cad: 331.0
+    k_yaw: 8.36
+    gun_cad: 5.687
+    jaw_axis_cad_deg: -135.0
+    tip_h0_mm: 8.5          # Z=0 에서 공구 끝이 상부근 윗면보다 위 (2026-11-09 실측 '빠져나옴' -8.5)
+  rb441t:
+    yaw_axis: [-151.0, -76.5]
+    tip: [-202.4, -135.5]   # CAD 두 집게 정중앙 (추정)
+    y_cad: 331.0
+    k_yaw: 8.36
+    gun_cad: 5.687
+    jaw_axis_cad_deg: -135.0
+    tip_h0_mm: 66.6         # CAD 추정 — 현장 실측(D1)으로 교체
