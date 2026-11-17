@@ -320,11 +320,19 @@ class TyingSequence(Node):
         self.detail = f'거부: {why}'
         self._publish()
 
-    def _fail(self, why):
-        """진행 중이던 것을 멈추고 실패로 끝낸다. 축 정지는 stage_node 가 한다."""
+    def _fail(self, why, stop_stage=True):
+        """진행 중이던 것을 멈추고 실패로 끝낸다. 축 정지는 stage_node 가 한다.
+
+        ⚠⚠ [2026-11-17 실장비] `stop_stage=False` — **stage_node 가 충돌 후퇴 중이면
+          세우지 않는다.** 예행연습에서 Z 가 -73.1mm 에서 충돌 감지 → stage_node 가
+          -58.1mm 로 후퇴를 시작했는데, 51ms 뒤 여기서 보낸 `/stage/stop` 이 후퇴를
+          취소해 Z 가 내려간 채(-89.4mm) 멈췄다. 후퇴는 stage_node 가 끝내게 둔다.
+          건 정지는 그대로 항상 보낸다.
+        """
         if self.step in (Step.IDLE, Step.DONE, Step.FAILED):
             return
-        self.stop_pub.publish(Empty())
+        if stop_stage:
+            self.stop_pub.publish(Empty())
         # ⚠ 결속건이 돌고 있을 수 있다 — 축을 멈춰도 건은 안 멈춘다
         if self.gun_on:
             self.gun_pub.publish(Float32(data=0.0))
@@ -368,7 +376,12 @@ class TyingSequence(Node):
         rej = (self.stage or {}).get('rejects')
         if rej is not None and self._rej0 is not None and rej > self._rej0:
             self._rej0 = rej
-            return self._fail(f"stage_node — {self._stage_detail()[4:]}")
+            det = self._stage_detail()
+            # ⚠ [2026-11-17] 충돌이면 stage_node 가 **이미 후퇴 중**이다 — 세우지 않는다
+            #   (`_fail` 주석). detail 은 '충돌 후퇴 — ...' 로 시작한다 (`_retreat`).
+            if det.startswith('충돌 후퇴'):
+                return self._fail(f'stage_node — {det}', stop_stage=False)
+            return self._fail(f"stage_node — {det[4:]}")
         if time.time() - self.t_step > self.step_timeout:
             return self._fail(f'{self.step.value} 타임아웃 {self.step_timeout:.0f}s')
 
