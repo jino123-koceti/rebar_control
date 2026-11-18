@@ -172,6 +172,10 @@ class DriveNode(Node):
         stop = self._safety_stop()
         if stop:
             return self._reject(stop)
+        blk = self._dir_blocked(d)
+        if blk:
+            return self._reject(f'{blk} — 그 방향으로 출발하지 않는다')
+        self._blk_t = None
         self.goal = d
         self.base = a
         # 헤딩 보정 — 이번 스텝에서 갚을 양 (거리 비례 상한), 예약은 소비한다
@@ -222,6 +226,17 @@ class DriveNode(Node):
         dr, dl = a[0] - self.base[0], -(a[1] - self.base[1])
         return (dr - dl) * self.cfg['mm_per_deg']
 
+    def _dir_blocked(self, sign):
+        """가려는 방향이 안전 계층(deck_edge 포함)에 막혀 있으면 사유, 아니면 None."""
+        s = self.safety
+        if s is None:
+            return None
+        if sign > 0 and getattr(s, 'block_forward', False):
+            return f"전진 차단 ({getattr(s, 'reason', '') or '안전 계층'})"
+        if sign < 0 and getattr(s, 'block_backward', False):
+            return f"후진 차단 ({getattr(s, 'reason', '') or '안전 계층'})"
+        return None
+
     def _drift_target(self):
         """이번 스텝의 좌우차 목표 [mm] — 진행률에 비례해 늘린다 (끝에서 drift_goal)."""
         if not self.drift_goal:
@@ -229,7 +244,11 @@ class DriveNode(Node):
         m = self._moved()
         if m is None or not self.goal:
             return 0.0
-        return self.drift_goal * min(1.0, abs(m) / abs(self.goal) + 0.1)
+        # ⚠ [2026-11-18] **감속(접근) 구간 전에 다 채우고 그 뒤로는 늘리지 않는다.** 끝에서 목표를
+        #   늘리면 저속·정지 직전에 회전 명령이 커지고, 오른쪽 모터(0x141)가 정지 뒤에 더 도는
+        #   것과 겹쳐 좌우차가 목표의 6배(+22mm, 목표 +3.5)까지 갔다 (장비 1회).
+        span = max(abs(self.goal) - self.approach, 0.5 * abs(self.goal))
+        return self.drift_goal * min(1.0, abs(m) / span + 0.1)
 
     def _left(self):
         m = self._moved()
@@ -323,6 +342,21 @@ class DriveNode(Node):
         if abs(left) <= self.tol:
             return self._stop('목표 도달')
 
+        # ⚠⚠ [2026-11-18] **가는 방향이 막히면 회전도 보내지 않고, 1초 넘게 막히면 끝낸다.**
+        #   position_control 은 막힌 방향의 직진 속도만 0 으로 자른다 — 회전 명령은 통과해
+        #   제자리 선회가 될 수 있다 (테스트베드 철근이 무너진다). 그리고 이 노드가 막힌 줄 모르고
+        #   90초 타임아웃까지 기다렸다 (작은 테스트베드에서 deck_edge 전·후진 차단, 3회).
+        blk = self._dir_blocked(left)
+        if blk:
+            self.cmd_pub.publish(Twist())
+            if getattr(self, '_blk_t', None) is None:
+                self._blk_t = time.time()
+            if time.time() - self._blk_t > 1.0:
+                self.rejects += 1
+                return self._stop(f'막힘 — {blk}')
+            self.detail = f'막힘 대기 — {blk}'
+            return
+        self._blk_t = None
         v = self.speed if abs(left) > self.approach else self.creep
         v = math.copysign(v, left)
         # 직진 유지 — 많이 간 쪽을 늦춘다.
