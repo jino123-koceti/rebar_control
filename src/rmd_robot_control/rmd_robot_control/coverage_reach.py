@@ -188,7 +188,12 @@ class Reach:
             e = env_raw['poses'].get(p) or env_raw['poses'].get(str(p))
             if e is None:
                 continue
-            poses_ab[p] = (v['A'], v['b'])
+            A = v['A']
+            # ⚠ [2026-11-18] 캘리 도구는 A 를 **9개 일렬**로 저장한다 (11-09 이후 형식). 3×3 중첩만
+            #   받으면 'float' object is not subscriptable 로 죽는다 — tying_planner 는 둘 다 읽는다.
+            if A and not isinstance(A[0], (list, tuple)):
+                A = [list(A[0:3]), list(A[3:6]), list(A[6:9])]
+            poses_ab[p] = (A, v['b'])
             # 하한 X 는 기계 끝단이라 여유를 빼지 않는다 (axes.yaml 주석 참조)
             env[p] = {'x': [e['x'][0], e['x'][1] - margin],
                       'y': [e['y'][0] + margin, e['y'][1] - margin]}
