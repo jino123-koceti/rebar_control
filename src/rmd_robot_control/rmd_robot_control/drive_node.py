@@ -76,6 +76,20 @@ class DriveNode(Node):
         #   누르기 전에 코드가 끊어야 한다 (2026-10-04 에 그렇게 당했다).
         #   실측 정상 좌우차는 전진 700mm 에서 ±0.4mm 였다.
         self.declare_parameter('max_drift_mm', 30.0)
+        # ── 헤딩 보정 (2026-11-18) — **다음 주행 하나에서 완만히 조향해 갚는다** ──────────
+        #   궤도 미끄럼은 바퀴 엔코더에 안 보인다: 좌우차를 0 으로 지켜도 헤딩이 스텝마다
+        #   0.1~0.4° 돌았다 (336L 배근 격자 실측, datasets/drive_test_20261118). 그래서 정지마다
+        #   카메라로 잰 헤딩 오차를 `/drive/heading_fix`(Float32, °, + = 반시계/왼쪽으로) 로 받아
+        #   다음 스텝의 **좌우차 목표**(= Δθ × heading_base_mm)로 바꾼다.
+        #   ⚠ 제자리 선회는 쓰지 않는다 — RC 테스트베드 철근이 스페이서에 얹혀 있어 무너진다
+        #     (사용자 2026-11-18). 그래서 갚는 양을 **주행 거리에 비례**로 묶는다 (100mm 당
+        #     heading_fix_per100_deg). 못 갚은 나머지는 버린다 — 다음 정지에서 다시 잰다.
+        #   목표는 진행률에 비례해 늘린다 (끝에서 다 채운다). 시뮬(scripts/rebar_robot/run_autonomy.py
+        #   --fix-mode steer --fix-per100 0.2) 정차 헤딩 평균 1.2° → 0.56°.
+        self.declare_parameter('heading_fix_enable', False)
+        self.declare_parameter('heading_fix_per100_deg', 0.2)
+        self.declare_parameter('heading_fix_max_deg', 1.0)
+        self.declare_parameter('heading_base_mm', 500.0)   # 유효 축거 — ⚠ 실측으로 바꿀 값 (axes.yaml wheel_base_m 0.5)
 
         g = self.get_parameter
         self.speed = float(g('speed_mps').value)
@@ -106,6 +120,9 @@ class DriveNode(Node):
         #   평문으로 비교해 "제어 권한 없음" 으로 매번 멈췄다.
         self.create_subscription(String, '/control_mode', self._on_mode, 10)
         self.create_subscription(Float32, '/drive/step', self._on_step, 10)
+        self.create_subscription(Float32, '/drive/heading_fix', self._on_heading_fix, 10)
+        self.fix_pending = 0.0   # 다음 스텝에 갚을 헤딩 [deg]
+        self.drift_goal = 0.0    # 이번 스텝의 최종 좌우차 목표 [mm]
         self.create_subscription(Empty, '/drive/abort',
                                  lambda m: self._stop('중단 명령'), 10)
 
@@ -134,6 +151,12 @@ class DriveNode(Node):
     def _on_safety(self, msg):
         self.safety = msg
 
+    def _on_heading_fix(self, msg):
+        v = float(msg.data)
+        if math.isfinite(v):
+            self.fix_pending = v
+            self.get_logger().info(f"헤딩 보정 예약 {v:+.2f}° (다음 주행에서)")
+
     def _on_step(self, msg):
         if self.moving:
             return self._reject(f'이미 주행 중이다 (남은 {self._left():+.0f}mm)')
@@ -151,6 +174,17 @@ class DriveNode(Node):
             return self._reject(stop)
         self.goal = d
         self.base = a
+        # 헤딩 보정 — 이번 스텝에서 갚을 양 (거리 비례 상한), 예약은 소비한다
+        g = self.get_parameter
+        fix, self.fix_pending = self.fix_pending, 0.0
+        self.drift_goal = 0.0
+        if bool(g('heading_fix_enable').value) and fix:
+            cap = min(float(g('heading_fix_max_deg').value),
+                      float(g('heading_fix_per100_deg').value) * abs(d) / 100.0)
+            use = max(-cap, min(cap, fix))
+            self.drift_goal = math.radians(use) * float(g('heading_base_mm').value)
+            self.get_logger().info(
+                f"헤딩 보정 {use:+.2f}° (요청 {fix:+.2f}°, 상한 {cap:.2f}°) → 좌우차 목표 {self.drift_goal:+.1f}mm")
         self.moving = True
         self.t_start = self.t_lost = time.time()
         self.detail = f'주행 시작 {d:+.0f}mm'
@@ -187,6 +221,15 @@ class DriveNode(Node):
             return 0.0
         dr, dl = a[0] - self.base[0], -(a[1] - self.base[1])
         return (dr - dl) * self.cfg['mm_per_deg']
+
+    def _drift_target(self):
+        """이번 스텝의 좌우차 목표 [mm] — 진행률에 비례해 늘린다 (끝에서 drift_goal)."""
+        if not self.drift_goal:
+            return 0.0
+        m = self._moved()
+        if m is None or not self.goal:
+            return 0.0
+        return self.drift_goal * min(1.0, abs(m) / abs(self.goal) + 0.1)
 
     def _left(self):
         m = self._moved()
@@ -267,7 +310,7 @@ class DriveNode(Node):
         #   돌아가 멈췄다. `stage_node` 도 매 tick 재요청한다.
         self._request('auto')
 
-        dr = self._drift()
+        dr = self._drift() - self._drift_target()
         if self.max_drift > 0 and abs(dr) > self.max_drift:
             self.rejects += 1
             return self._stop(
@@ -288,7 +331,7 @@ class DriveNode(Node):
         #   2026-10-04 에 후진에서 부호를 뒤집어 놓았더니 **양의 피드백**이 되어
         #   장비가 선회했다 (사람이 이스탑으로 멈췄다). 전진 두 번은 멀쩡했으니
         #   전진만 시험하면 드러나지 않는다.
-        w = -self.kstraight * self._drift()
+        w = -self.kstraight * (self._drift() - self._drift_target())
         w = max(-self.cfg['max_angular_radps'], min(self.cfg['max_angular_radps'], w))
         _ = dr                                 # 위에서 이미 한계를 봤다
         t = Twist()
