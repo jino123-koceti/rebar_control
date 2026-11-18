@@ -9,7 +9,7 @@
 #
 # ⚠ rb611t 값은 2026-11-17 실장비 4자세 캘리 b 에 맞춤 (잔차 최대 2.2mm, 시뮬 scripts/rebar_robot/tool_kinematics.py).
 # ⚠ rb441t 는 CAD(시뮬) 형상 기준 **추정** — 공구를 바꾸면 캘리 재수집 후 tools/calib/fit_tool_kinematics.py 로 다시 맞출 것.
-active: rb611t
+active: rb441t   # [2026-11-18] RB441T 장착
 tools:
   rb611t:
     yaw_axis: [-151.0, -76.5]

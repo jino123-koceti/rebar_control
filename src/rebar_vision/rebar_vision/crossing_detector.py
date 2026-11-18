@@ -94,7 +94,7 @@ class CrossingDetector(Node):
         #     진짜 상부근 교차점 0.416~0.482 / 허위·하부근 0.177~0.252
         #     → 빈 구간 한가운데인 **0.35**. 여유가 양쪽으로 0.07 이상이다.
         #   근거 그림: docs/design/figures/layer_roi_split.png 등
-        self.declare_parameter('layer_ratio_min', 0.35)
+        self.declare_parameter('layer_ratio_min', 0.0)  # [2026-11-18 RB441T 기본값] 옛 비율 필터 끔 — 작업 범위 안 상부근을 오제외했다. 층은 drop_lower_layer 로
         self.declare_parameter('layer_radius_px', 50)
         # ⚠⚠ [2026-11-06] **1단 배근 구간에서는 층 필터를 건너뛴다.**
         #   테스트베드가 1단·2단 **혼재**라 전역으로 끌 수도, 켤 수도 없다.
@@ -183,7 +183,7 @@ class CrossingDetector(Node):
         #   `local_refine_apply`: 보정 좌표를 `/rebar/crossings` 에 쓴다 (보정량이 한도 안일 때만)
         #   ⚠ 둘 다 기본 꺼짐 — 끄면 이 기능이 없던 때와 똑같다. 정답 대비 정확도는 아직 미검증.
         #   배근 방향(`dir1_cam`)은 `tying_planner` 의 `diag_mode` 가 집게를 배근 대각에 맞추는 데 쓴다.
-        self.declare_parameter('local_refine', False)
+        self.declare_parameter('local_refine', True)  # [2026-11-18 RB441T 기본값] 기록만 (apply 는 꺼짐) — drop_lower_layer·대각이 쓴다
         self.declare_parameter('local_refine_apply', False)
         self.declare_parameter('local_refine_max_mm', 8.0)    # 이보다 많이 옮기면 RF-DETR 값 유지 (이중 배근 등)
         self.declare_parameter('local_refine_radius_mm', 60.0)
@@ -194,7 +194,7 @@ class CrossingDetector(Node):
         #   실측 2026-11-18: 상부근 0~-13mm / 하부근 -110~-129mm — 둘 사이가 넓다.
         #   그중 2개가 planner 깊이 필터(330~660)를 통과해 결속 예행연습에서 하부근으로 내려갔다.
         #   기본 꺼짐. 프레임 모델이 실패하면 아무것도 빼지 않는다.
-        self.declare_parameter('drop_lower_layer', False)
+        self.declare_parameter('drop_lower_layer', True)  # [2026-11-18 RB441T 기본값]
         self.declare_parameter('drop_below_mm', 50.0)
         self.grid_info_pub = self.create_publisher(String, '/rebar/grid_info', 10)
 

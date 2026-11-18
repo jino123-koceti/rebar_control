@@ -134,21 +134,21 @@ class TyingSequence(Node):
         #   ⚠ 배근 높이가 바뀌면 이 값도 바뀐다. **자세마다 다를 수 있다** —
         #     공구 끝단 앞부분이 더 깊게 내려온다. 위 측정은 1번 자세뿐이다.
         #   ⚠ 긁는 증상이 보이면 **여기부터 올려라** (-5 로).
-        self.declare_parameter('z_clear_mm', -12.0)
+        self.declare_parameter('z_clear_mm', -25.0)  # [2026-11-18 RB441T 기본값] RB441T 끝이 611T 보다 24mm 높다 (-12 는 611T 값)
         # XY 가 목표에서 이만큼 안으로 들어오면 **Z 하강을 미리 시작**한다.
         # 건이 아직 결속깊이보다 한참 위에 있어 안전하고, 비스듬히 접근한다.
         self.declare_parameter('xy_blend_mm', 40.0)
         # ⚠ 캘리브레이션 모델이 틀린 깊이를 내도 **매트를 찍지 않도록** 범위를
         #   강제한다. 작업영역 검사(`envelope`)에는 X·Y 만 있다 — Z 는 자세별
         #   실측이 없다. 모델 잔차가 Z 2.7mm 라 여유를 넉넉히 둔다.
-        self.declare_parameter('z_tie_min_mm', -95.0)
+        self.declare_parameter('z_tie_min_mm', -120.0)  # [2026-11-18 RB441T 기본값] Z 바닥(z_max) -137
         self.declare_parameter('z_tie_max_mm', -40.0)
         # ⚠ [2026-11-18] **공구별 결속 깊이 보정.** 캘리(stage_camera.yaml)의 자세별 Z 는
         #   RB611T 로 받은 값이다. RB441T 는 공구 끝이 **24.1mm 짧다** (같은 자리에서
         #   상부근 접촉 Z: 611T -25.1 / 441T -49.3, 2026-11-18 실측) → 같은 깊이를
         #   묶으려면 목표 z 에 이만큼 더한다 (441T ≈ -24). 범위 검사는 **더한 뒤**에 한다.
         #   기본 0 = 기존 동작. z_tie_min_mm 도 함께 낮춰야 한다 (Z 바닥 z_max ≈ -137).
-        self.declare_parameter('z_tool_offset_mm', 0.0)
+        self.declare_parameter('z_tool_offset_mm', 6.0)  # [2026-11-18 RB441T 기본값] RB611T 캘리 Z 보다 6mm 얕게 (현장 확인)
         # ── 결속건 ─────────────────────────────────────────────────────────
         # **기본이 꺼짐**이다. 켜는 것은 명시적 결정이어야 한다 — 되돌릴 수 없고
         # 작업영역 안에 사람이 있을 수 있다. 꺼져 있으면 단계는 지나가되
@@ -160,11 +160,11 @@ class TyingSequence(Node):
         #   것을 그대로 쓴다. 그래서 **자세에서 이만큼 안쪽**만 받는다 (자세 판별 허용 1.5° 보다 작게:
         #   돌린 뒤에도 stage_node 가 같은 자세로 알아본다). 대각 보정량은 실측 −0.1~+1.1° 였다.
         self.declare_parameter('diag_max_dev_deg', 1.4)
-        self.declare_parameter('yaw_fine_tol_deg', 0.1)
+        self.declare_parameter('yaw_fine_tol_deg', 0.3)  # [2026-11-18 RB441T 기본값] stage_node 도달 판정(건 0.24°)보다 커야 무한 재전송이 안 난다
         # 회전 높이 — 회전(자세 변경·미세 조정) 전에 Z 를 올릴 높이. NaN 이면 z_safe_mm (지금과 같음).
         #   공구 끝이 높은 공구(RB441T: Z=0 에서 상부근 위 ~66mm)는 0 까지 안 올려도 된다 — 동시 동작
         #   1단계에서 상하 이동을 줄이는 데 쓴다. 복귀(z 없는 목표)는 항상 z_safe_mm 까지 올린다.
-        self.declare_parameter('z_rot_mm', NAN)
+        self.declare_parameter('z_rot_mm', -20.0)  # [2026-11-18 RB441T 기본값]
         self.declare_parameter('gun_topic', '/motor_0/vel')
         self.declare_parameter('gun_speed', 1.0)     # Pololu Float32 -1.0~1.0
         # ⚠⚠ [2026-11-06] Z 상승과 XY 후퇴를 **겹친다.**
@@ -349,6 +349,7 @@ class TyingSequence(Node):
     def _reject(self, why):
         self.get_logger().error(f"거부 — {why}")
         self.step = Step.FAILED
+        self.asked_gun = None        # [2026-11-18] 남은 대각 건각이 다음 목표에 붙지 않게
         self.detail = f'거부: {why}'
         self._publish()
 
@@ -370,6 +371,7 @@ class TyingSequence(Node):
             self.gun_pub.publish(Float32(data=0.0))
         self._fire_phase = 0
         self.step = Step.FAILED
+        self.asked_gun = None        # [2026-11-18] 중단된 목표의 대각 건각이 다음 목표에 붙었다 (+16.57° → 1번 자세 거부)
         self.detail = f'중단: {why}'
         self.get_logger().warning(self.detail)
         self._publish()

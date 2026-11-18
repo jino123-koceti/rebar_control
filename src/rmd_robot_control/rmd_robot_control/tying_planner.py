@@ -156,7 +156,7 @@ class TyingPlanner(Node):
         #   (`/rebar/grid_info` 의 배근 방향, crossing_detector `local_refine`), 그 건각에서 같은 공구 끝을
         #   묶는 스테이지 좌표를 기구학(`tool_kinematics`)으로 다시 낸다. 자세는 그대로라 작업영역·회전
         #   안전창도 그대로다. 보정이 `diag_max_dev_deg` 를 넘거나 범위 밖이면 그 점은 자세 각도 그대로.
-        self.declare_parameter('diag_mode', False)
+        self.declare_parameter('diag_mode', True)  # [2026-11-18 RB441T 기본값] 장비 예행연습 검증
         self.declare_parameter('diag_max_dev_deg', 1.4)
         self.declare_parameter('grid_info_max_age_sec', 20.0)
         self.declare_parameter('tool', '')               # '' = tool_kinematics.yaml 의 active
