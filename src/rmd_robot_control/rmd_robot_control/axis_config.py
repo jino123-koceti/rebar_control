@@ -294,6 +294,13 @@ def load_pose_id(name='yaw'):
         edge_gun = sum(((e - int(noon) + cpr // 2) % cpr - cpr // 2)
                        for e in es) / len(es) / cpg
         tol_gun = float(enc.get('pose_id_tolerance_gun_deg', 2.0))
+        # ⚠⚠ [2026-11-18] **멀티턴 기준점으로 아는 각도는 허용을 따로 둔다.**
+        #   1.5° 는 **단회전 별칭** 때문에 조인 값이다 (위 `identify_pose`). 기준점이 있으면
+        #   건각은 멀티턴으로 정확히 알고 별칭도 없다. 그런데 대각 결속은 자세에서 건각을
+        #   최대 `diag_max_dev_deg`(1.4°) 옮기고, 정착 오차 0.2~0.3° 가 더해지면 1.5° 를 넘어
+        #   '자세 사이' 로 판정돼 다음 회전이 막혔다 (장비 2026-11-18: 3번 자세 +6.16°).
+        #   가장 가까운 두 자세(12시 0° ↔ 3번 4.62°)의 절반 2.31° 보다 작아야 자세가 겹치지 않는다.
+        tol_anchor = float(enc.get('pose_id_tolerance_anchor_gun_deg', 2.0))
         cand = {0: 0.0}                          # 0 = 12시 (호밍 직후 자세)
         cand.update({int(k): float(v) for k, v in poses.items()})
         out = {}
@@ -307,7 +314,7 @@ def load_pose_id(name='yaw'):
         pad = float(enc.get('gun_range_pad_deg', 3.0))
         gs = [p['gun'] for p in out.values()]
         return dict(poses=out, cpr=cpr, cpg=cpg, noon=int(noon), gear=gear,
-                    edge_gun=edge_gun, tol_gun=tol_gun, tol=tol_gun * cpg,
+                    edge_gun=edge_gun, tol_gun=tol_gun, tol=tol_gun * cpg, tol_gun_anchor=tol_anchor,
                     gun_lo=min(gs) - pad, gun_hi=max(gs) + pad, pad=pad,
                     period=360.0 / gear,          # 단회전이 접히는 주기 (건 28.8°)
                     limit_gun=float(enc.get('search_limit_gun_deg', 26.0)))
@@ -353,9 +360,10 @@ def pose_from_gun(info, gun):
         d = gun - p['gun']
         if bd is None or abs(d) < abs(bd):
             best, bd = n, d
-    if abs(bd) > info['tol_gun']:
+    tol = info.get('tol_gun_anchor', info['tol_gun'])     # 멀티턴 각도 → 별칭 없음 (위 load_pose_id)
+    if abs(bd) > tol:
         return None, (f"자세 사이다 — 건 {gun:+.2f}°, 가장 가까운 {pose_label(best)} "
-                      f"에서 {bd:+.2f}° (허용 ±{info['tol_gun']:.2f}°)")
+                      f"에서 {bd:+.2f}° (허용 ±{tol:.2f}°)")
     out = dict(info['poses'][best])
     out['err_gun'], out['gun_now'] = bd, gun
     return best, out
