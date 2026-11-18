@@ -96,6 +96,9 @@ def generate_launch_description():
         DeclareLaunchArgument('use_ui', default_value='true',
                               description='웹 UI 브릿지(HTTP) 기동'),
         DeclareLaunchArgument('ui_port', default_value='8080'),
+        # Z 엔코더 에러(0x4000) 자동 복구. 끄면 사람이 `recover z` 를 쳐야 한다.
+        DeclareLaunchArgument('use_z_watchdog', default_value='true',
+                              description='Z 엔코더 에러 자동 복구 감시'),
     ]
 
     motor = Node(
@@ -204,6 +207,33 @@ def generate_launch_description():
         }],
         respawn=True, respawn_delay=2.0,
     )
+    # ── Z 엔코더 에러 자동 복구 ─────────────────────────────────────────
+    # 왜 필요한가 [2026-11-18]: Z(0x147)가 `errorState=0x4000`(엔코더 데이터
+    #   오류)에 들어가면 **스스로 풀리지 않는다.** 이날 두 번 났고(12:06~12:28,
+    #   13:27~13:29) 둘 다 사람이 Z 모터 전원을 내렸다 올려서 끝냈다 — 그리고
+    #   전원 재인가는 **멀티턴을 날려 재호밍을 강제한다.**
+    #   그동안 `z_watchdog` 는 **코드와 setup.py 엔트리포인트에만 있고 런치에는
+    #   없었다.** 그래서 `0x76` 리셋이 한 번도 시도되지 않았다 — "복구가 안 된다"
+    #   의 정체는 고장이 아니라 복구기가 안 떠 있던 것이다.
+    # 무엇을 하는가: `/motor_error` 에서 0x4000 을 보면 `recover z`(잠금 →
+    #   0x76 → 0x88)를 쏘고, 리셋 전후 **단회전**이 같은지로 "축이 안 움직였다"
+    #   를 증명한 뒤 멀티턴 차이만큼 원점을 보정한다(`/homing/ref_shift`).
+    #   증명이 안 되면 복원을 포기하고 재호밍을 요구한다 — 틀린 원점으로 Z 를
+    #   내리면 철근을 찍기 때문이다.
+    # ⚠ respawn 이 안전한 이유: 이 노드는 뜨면서 아무 명령도 쏘지 않는다.
+    #   에러를 **본** 뒤에만 움직이고, 0x76 은 브레이크 잠금 상태에서 나간다.
+    z_watch = Node(
+        package='rmd_robot_control', executable='z_watchdog',
+        name='z_watchdog', output='screen',
+        parameters=[{
+            'error_mask': 0x4000,   # 과온도·과전류에 리셋을 거는 건 원인을 덮는 짓
+            'cooldown_sec': 15.0,
+            'max_tries': 5,
+        }],
+        condition=IfCondition(LaunchConfiguration('use_z_watchdog')),
+        respawn=True, respawn_delay=2.0,
+    )
+
     stage = Node(
         package='rmd_robot_control', executable='stage_node',
         name='stage_node', output='screen',
@@ -860,7 +890,7 @@ def generate_launch_description():
         LogInfo(msg=['리모콘 조작 구성 기동 — 안전 차단: ', use_safety,
                      ' / 호밍은 자동으로 돌지 않는다 (/homing_cmd 로 시작)']),
         motor, lateral, remote_bridge, remote_teleop, ezi_io, safety, mode_arbiter,
-        homing, stage, tying, planner, camera, cam_watch, cam_watch_side,
+        homing, z_watch, stage, tying, planner, camera, cam_watch, cam_watch_side,
         deck_edge, pololu,
         drive, navigator, detector, ui,
     ])

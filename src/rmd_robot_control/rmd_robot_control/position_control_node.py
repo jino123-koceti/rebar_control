@@ -2271,7 +2271,14 @@ class PositionControlNode(Node):
                     # ⚠ **토픽으로도 낸다.** 로그만 있으면 다른 노드가 못 본다 —
                     #   Z 의 `0x4000` 을 감시해 자동 복구하는 `z_watchdog` 가 쓴다.
                     #   상태가 **바뀔 때만** 보낸다 (에러는 100ms 마다 쏟아진다).
-                    if self._err_seen.get(motor_id) != error_state:
+                    # ⚠⚠ **로그는 '바뀔 때만' 찍는다.** [2026-11-18] 이 블록이
+                    #   0x9A 폴링(2Hz × 6축)마다 '에러 없음' 을 INFO 로 찍고
+                    #   있었다 — 최근 5분 저널 3532줄 중 3510줄(99.4%)이 그것이고
+                    #   Z 의 `0x4000` 2516줄이 그 사이에 묻혀 있었다. 에러 쪽도
+                    #   래치되면 2Hz 로 같은 줄을 쏟으므로 5초로 throttle 한다
+                    #   (온도·전압 추이는 그 간격으로도 충분히 보인다).
+                    changed = (self._err_seen.get(motor_id) != error_state)
+                    if changed:
                         self._err_seen[motor_id] = error_state
                         self.motor_err_pub.publish(String(data=json.dumps({
                             'id': motor_id, 'state': error_state,
@@ -2285,14 +2292,27 @@ class PositionControlNode(Node):
                             hit.append(f'미정의 0x{unknown:04X}')
                         # 온도·전압을 **같이** 찍는다. 과온도인지 아닌지는 이게 있어야
                         # 가려진다 (DATA[1] 모터온도 · DATA[2] MOS온도 · DATA[4:6] 전압).
-                        self.get_logger().error(
-                            f'MOTOR ERROR 0x{motor_id:03X}: errorState=0x{error_state:04X} '
+                        line = (
+                            f'MOTOR ERROR 0x{motor_id:03X}: '
+                            f'errorState=0x{error_state:04X} '
                             f'[{" · ".join(hit) or "해당 없음"}] '
                             f'모터 {data[1]}°C / MOS {data[2]}°C / '
                             f'{(data[4] | (data[5] << 8)) / 10.0:.1f}V'
                         )
-                    else:
-                        self.get_logger().info(f'모터 0x{motor_id:03X} 에러 없음')
+                        # ⚠⚠ **호출지점을 둘로 나눈 이유.** rclpy 는 한 호출지점의
+                        #   `throttle_duration_sec` 값이 바뀌면
+                        #   `ValueError: Requested logging filters cannot be
+                        #   changed between calls` 를 던진다. 이 블록은
+                        #   `except` 로 감싸여 있어서 그 예외가 '응답 파싱 오류'
+                        #   한 줄로 먹히고 **에러 보고가 조용히 죽는다.**
+                        #   그래서 값을 섞지 않고 줄을 따로 둔다.
+                        if changed:
+                            self.get_logger().error(line)
+                        else:
+                            self.get_logger().error(
+                                line, throttle_duration_sec=5.0)
+                    elif changed:
+                        self.get_logger().info(f'모터 0x{motor_id:03X} 에러 해소')
             else:
                 self.get_logger().debug(f"모터 0x{motor_id:03X} 알 수 없는 명령 응답: 0x{command:02X}")
 
