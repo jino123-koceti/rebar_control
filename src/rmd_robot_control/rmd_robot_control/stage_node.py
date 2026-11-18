@@ -1929,6 +1929,17 @@ class StageNode(Node):
             self._lock_later(name)
             self.target.pop(name, None)
         if not self.target:
+            # ⚠⚠ [2026-11-18] **회전 중에 합친 XY 만 끝났으면 회전은 계속한다.**
+            #   전에는 여기서 `_stop` → (yaw_moving 이므로) `_yaw_done` 으로 가서
+            #   **yaw 를 자세 사이에서 '도달' 로 끝냈다.** 장비 실측: 1번→4번 회전이
+            #   건 -2.04° 와 +4.91° 에서 두 번 끊겨 상위가 회전을 세 번 다시 보냈고
+            #   (+1.5초, 눈으로 '뚝뚝'), 고정 자세 회차도 같은 이유로 첫 회전이 바로
+            #   끝났다. 로컬 시뮬(scripts/robot/stage_sim)로 재현·확인.
+            if self.yaw_moving:
+                self.moving = False
+                self.target_unit = 'mm'
+                self.get_logger().info('회전 중 합친 XY 도착 — 회전은 계속')
+                return
             self._stop('목표 도달')
 
     def _publish_status(self):
