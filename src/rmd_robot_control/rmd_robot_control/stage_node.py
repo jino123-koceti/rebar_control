@@ -366,6 +366,11 @@ class StageNode(Node):
         #   만족 못 하고 재전송하며 왕복한다 (2026-11-05 실측 2.5초/회차).
         self.declare_parameter('yaw_fine_tol_deg', 1.0)
         self.declare_parameter('yaw_fine_speed_dps', 60.0)  # 회차 회전 속도
+        # ⚠⚠ [2026-11-18] **재보정이 회전 방향을 뒤집으면 백래시만큼 반대로 넘친다.**
+        #   장비 시험(가감속 1000~2000): 재보정이 난 회전은 전부 -0.32 → +0.37 처럼 반대쪽으로
+        #   넘어갔다. 뒤집는 재보정이면 이만큼(건 °) **더 지나가게** 조준하고, 다음 회차가
+        #   원래 회전 방향으로 들어오게 한다 (백래시를 늘 같은 쪽으로 몬다). 0 = 끔.
+        self.declare_parameter('yaw_backoff_gun_deg', 0.0)
 
         g = self.get_parameter
         self.speed = float(g('move_speed_dps').value)
@@ -438,6 +443,8 @@ class StageNode(Node):
         self.yaw_over = float(g('yaw_overshoot_gun_deg').value)
         self.yaw_fine_tol = float(g('yaw_fine_tol_deg').value)
         self.yaw_fine_speed = float(g('yaw_fine_speed_dps').value)
+        self.yaw_backoff = float(g('yaw_backoff_gun_deg').value)
+        self._yaw_dir = 0.0
 
         # yaw 도 같이 싣는다 — 관절 발행·브레이크·위치 구독 경로를 공유한다.
         # mm 환산이 없는 축이라 `mm_of`/`deg_of` 는 AXES 에만 쓴다.
@@ -724,6 +731,22 @@ class StageNode(Node):
                         f"{'갈 수 있다' if ok else '역시 범위 밖이다'}")
         return f"{bad} [지금 {why}]{hint}"
 
+    def _reload_yaw(self):
+        """yaw 이동 파라미터를 **회전마다** 다시 읽는다 [2026-11-18].
+        기동 때만 읽어서 값 하나 바꿀 때마다 재시작 → 기준점 소실 → 재호밍이었다."""
+        g = self.get_parameter
+        self.yaw_speed = float(g('yaw_speed_dps').value)
+        self.yaw_tol = float(g('yaw_tol_deg').value)
+        self.yaw_gun_tol = float(g('yaw_gun_tol_deg').value)
+        self.yaw_settle_sec = float(g('yaw_settle_sec').value)
+        self.yaw_still_deg = float(g('yaw_settle_still_deg').value)
+        self.yaw_still_n = int(g('yaw_settle_still_n').value)
+        self.yaw_max_pass = int(g('yaw_settle_passes').value)
+        self.yaw_over = float(g('yaw_overshoot_gun_deg').value)
+        self.yaw_fine_tol = float(g('yaw_fine_tol_deg').value)
+        self.yaw_fine_speed = float(g('yaw_fine_speed_dps').value)
+        self.yaw_backoff = float(g('yaw_backoff_gun_deg').value)
+
     def _on_yaw_pose(self, msg):
         """yaw 를 1~4번 자세(또는 0=12시)로 돌린다. 상대 이동이라 원점이 필요 없다."""
         want = int(msg.data)
@@ -778,7 +801,7 @@ class StageNode(Node):
 
         g = info['poses']
         # 기동 때 한 번만 읽으면 런타임 변경이 안 먹는다 — 명령마다 다시 읽는다
-        self.yaw_speed = float(self.get_parameter('yaw_speed_dps').value)
+        self._reload_yaw()
         self.yaw_want = want
         # ⚠ 현재 건 각도는 **기준점**에서 낸다. 위치 토픽(0x92)은 멈추면 묵고,
         #   단회전은 별칭이 있다 — 둘 다 여기서 쓰면 안 된다.
@@ -795,6 +818,7 @@ class StageNode(Node):
             if d_gun else 0.0
         self.yaw_tgt = (self.deg['yaw']
                         + (self.gun_now() - (g[want]['gun'] - pre)) * info['gear'])
+        self._yaw_dir = math.copysign(1.0, self.yaw_tgt - self.deg['yaw'])
         self.yaw_moving = True
         self._yaw_best, self._yaw_worse = None, 0
         self._yaw_settle, self._yaw_pass = None, 0
@@ -880,11 +904,12 @@ class StageNode(Node):
         else:
             self.yaw_win = None
 
-        self.yaw_speed = float(self.get_parameter('yaw_speed_dps').value)
+        self._reload_yaw()
         self.yaw_want = None            # 자세 번호가 아니라 각도 목표다
         # ⚠ 위 자세 경로와 **같은 규약**이다 — `현재 − 목표`. 바꾸지 말 것.
         self.yaw_tgt = (self.deg['yaw']
                         + (now_gun - want_gun) * info['gear'])
+        self._yaw_dir = math.copysign(1.0, self.yaw_tgt - self.deg['yaw'])
         self.yaw_moving = True
         self.t_start = self.t_arm = self.t_grant_lost = time.time()
         self._yaw_park_at = None        # 다시 쓰므로 지연 주차 취소
@@ -1104,7 +1129,13 @@ class StageNode(Node):
             f'yaw 정착 후 건 {gerr:+.2f}° 벗어났다 (스프링백) — '
             f'{self._yaw_pass}/{self.yaw_max_pass}회차 재보정')
         # ⚠ 부호 규약: `+모터 → −건` 이므로 −gerr 를 더한다
-        self.yaw_tgt = self.deg['yaw'] - gerr * float(info['gear'])
+        aim = gerr
+        corr_dir = math.copysign(1.0, -gerr)             # 이번 보정의 모터축 방향
+        if self.yaw_backoff > 0 and self._yaw_dir and corr_dir != self._yaw_dir:
+            aim = gerr + math.copysign(self.yaw_backoff, gerr)   # 지나쳐 두고 다음 회차에 원래 방향으로
+            self.get_logger().info(
+                f'yaw 재보정이 방향을 뒤집는다 — 건 {self.yaw_backoff:.2f}° 더 지나가게 조준')
+        self.yaw_tgt = self.deg['yaw'] - aim * float(info['gear'])
         self.t_start = self.t_arm = self.t_grant_lost = time.time()
         self._yaw_park_at = None        # 다시 쓰므로 지연 주차 취소
         self._yaw_sent = 0.0
@@ -1148,6 +1179,9 @@ class StageNode(Node):
         self.yaw_moving = False
         self.yaw_tgt = None
         self.yaw_win = None
+        # ⚠ [2026-11-18] **회전이 끝날 때마다 저장한다.** 기준점을 잡은 순간에만 저장하면
+        #   그 뒤 미세 조정·회전으로 멀티턴이 바뀌어 재시작 때 복원이 거부됐다 (이날 2회 재호밍).
+        self._save_yaw_anchor()
         # ⚠ XY 가 아직 가고 있으면 권한을 반납하지 않는다 — 반납하면 중재기가
         #   manual 로 돌아가 남은 이동이 끊긴다
         if not self.target:
