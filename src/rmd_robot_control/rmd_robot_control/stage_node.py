@@ -317,7 +317,9 @@ class StageNode(Node):
         # [2026-11-06] 12000 → 20000. 출력축 87 → **145 mm/s²**
         #   (Z 는 X4-10 / 12.5:1). 전류 피크 1.08A, 정격 7.8A 대비 7배 여유.
         self.declare_parameter('accel_dpss_z', 20000.0)
-        self.declare_parameter('accel_dpss_yaw', 0.0)   # 가속에 둔감 — 손대지 않는다
+        # [2026-11-18] 0(모터 기본, 사실상 무제한) → **1500**. 장비 yaw 정착 시험(1→2→3→4→1 ×2)에서
+        #   tol 1.0·backoff 0.4 와 함께 최종 0.1° 이내 7/8, 반대 출렁임 없음. 회전당 +0.5~1s.
+        self.declare_parameter('accel_dpss_yaw', 1500.0)
         # 중재기에서 권한을 받기까지 기다리는 시간. ⚠ 0 이면 **요청 직후 50ms 에**
         # "권한 없음" 으로 판단해 중단한다 — 리모콘을 쓴 뒤에는 모드가 manual 로
         # 돌아가 있어 항상 그렇게 된다 (2026-10-04 에 yaw 회전이 그래서 죽었다).
@@ -325,7 +327,9 @@ class StageNode(Node):
         # ⚠ 끄면 프레임 충돌을 막을 것이 없다. 범위를 다시 재는 동안만 끈다.
         self.declare_parameter('enforce_envelope', True)
         self.declare_parameter('yaw_speed_dps', 60.0)     # 모터축. 실측 3.5s/208°
-        self.declare_parameter('yaw_tol_deg', 3.0)        # 도달 판정 (모터축)
+        # [2026-11-18] 3.0 → **1.0**. 3.0 은 목표 2~3° 앞에서 끊어 끝 위치가 매번 달랐다
+        #   (장비 시험: 3.0 은 3→4 에서 재보정 3회로도 못 잡음, 1.0 은 7/8 이 0.1° 이내).
+        self.declare_parameter('yaw_tol_deg', 1.0)        # 도달 판정 (모터축)
         # ⚠ 건 각도 기준 도달 판정. 자세 판별 허용(±1.50°)보다 **안쪽**이어야
         #   한다 — 아니면 '도달' 직후에 자세를 못 가려 다음 동작이 거부된다.
         self.declare_parameter('yaw_gun_tol_deg', 1.0)
@@ -370,7 +374,7 @@ class StageNode(Node):
         #   장비 시험(가감속 1000~2000): 재보정이 난 회전은 전부 -0.32 → +0.37 처럼 반대쪽으로
         #   넘어갔다. 뒤집는 재보정이면 이만큼(건 °) **더 지나가게** 조준하고, 다음 회차가
         #   원래 회전 방향으로 들어오게 한다 (백래시를 늘 같은 쪽으로 몬다). 0 = 끔.
-        self.declare_parameter('yaw_backoff_gun_deg', 0.0)
+        self.declare_parameter('yaw_backoff_gun_deg', 0.4)
 
         g = self.get_parameter
         self.speed = float(g('move_speed_dps').value)
