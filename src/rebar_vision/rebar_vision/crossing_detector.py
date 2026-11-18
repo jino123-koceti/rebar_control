@@ -189,6 +189,13 @@ class CrossingDetector(Node):
         self.declare_parameter('local_refine_radius_mm', 60.0)
         self.declare_parameter('refine_band_mm', [135.0, 190.0])   # 데크 위 상부근 높이 띠 (실측 167~173)
         self.declare_parameter('refine_roi_u', [260, 1020])        # 컬러 화소 열 범위 — 좌우 프레임 레일 제외
+        # ⚠ [2026-11-18] **하부근 가짜 교차점 제외** (`local_refine` 이 켜져 있어야 동작).
+        #   상부근 띠 중앙값(`deck_h_mm`)보다 `drop_below_mm` 넘게 낮은 검출을 결과에서 뺀다.
+        #   실측 2026-11-18: 상부근 0~-13mm / 하부근 -110~-129mm — 둘 사이가 넓다.
+        #   그중 2개가 planner 깊이 필터(330~660)를 통과해 결속 예행연습에서 하부근으로 내려갔다.
+        #   기본 꺼짐. 프레임 모델이 실패하면 아무것도 빼지 않는다.
+        self.declare_parameter('drop_lower_layer', False)
+        self.declare_parameter('drop_below_mm', 50.0)
         self.grid_info_pub = self.create_publisher(String, '/rebar/grid_info', 10)
 
         self.R, self.t = None, None
@@ -412,6 +419,9 @@ class CrossingDetector(Node):
                 fm, fm_why = None, f'예외 {type(e).__name__}: {e}'
             t_fm = time.time() - t_fm
         dets = []
+        drop_on = fm is not None and bool(g('drop_lower_layer').value)
+        drop_lim = float(g('drop_below_mm').value)
+        n_low = 0
         for u, v, name, conf in merged:
             ui, vi = int(round(u)), int(round(v))
             z = self._depth_at(dimg, ui, vi, scale)
@@ -422,7 +432,9 @@ class CrossingDetector(Node):
             #   X 를 맞추는 정보가 사실상 깊이에 들어 있다. 빼면 LOO 가
             #   12.0 → 20.2mm 로 나빠졌다 (짝 47개, 다섯 모델 비교).
             p = np.array([(u - cx) * z / fx, (v - cy) * z / fy, z], dtype=float)
+            h_rel = None
             if fm is not None:
+                h_rel = float(p @ fm['n'] + fm['d0'] - fm['hb'])   # 상부근 띠 중앙 기준 높이 (mm)
                 try:
                     from rebar_vision.grid_refine import refine
                     r = refine(fm, p, r_local=float(g('local_refine_radius_mm').value))
@@ -434,7 +446,12 @@ class CrossingDetector(Node):
                 grid_rows.append({'u': ui, 'v': vi, 'conf': round(float(conf), 3),
                                   'raw': [round(float(x), 2) for x in p],
                                   'ref': None if r is None else [round(float(x), 2) for x in r],
-                                  'move_mm': None if mv is None else round(mv, 2), 'applied': used})
+                                  'move_mm': None if mv is None else round(mv, 2), 'applied': used,
+                                  'h_rel_mm': round(h_rel, 1),
+                                  'dropped': bool(drop_on and h_rel < -drop_lim)})
+                if drop_on and h_rel < -drop_lim:
+                    n_low += 1
+                    continue                   # 하부근 — 결속 대상 아님
                 if used:
                     p = np.asarray(r, dtype=float)
             if self.R is not None:
@@ -457,6 +474,8 @@ class CrossingDetector(Node):
                              'deck_h_mm': round(fm['hb'], 1), 'n_lines': fm['n_lines'],
                              'spread_deg': round(fm['spread'], 3)})
             self.grid_info_pub.publish(String(data=_json.dumps(info, ensure_ascii=False)))
+            if drop_on:
+                self.get_logger().info(f"하부근 제외 {n_low}개 (상부근보다 {drop_lim:.0f}mm 넘게 낮음)")
             mvs = [r['move_mm'] for r in grid_rows if r['move_mm'] is not None]
             self.get_logger().info(
                 f"국소 보정 {'적용' if refine_apply else '기록만'} — "
