@@ -143,6 +143,12 @@ class TyingSequence(Node):
         #   실측이 없다. 모델 잔차가 Z 2.7mm 라 여유를 넉넉히 둔다.
         self.declare_parameter('z_tie_min_mm', -95.0)
         self.declare_parameter('z_tie_max_mm', -40.0)
+        # ⚠ [2026-11-18] **공구별 결속 깊이 보정.** 캘리(stage_camera.yaml)의 자세별 Z 는
+        #   RB611T 로 받은 값이다. RB441T 는 공구 끝이 **24.1mm 짧다** (같은 자리에서
+        #   상부근 접촉 Z: 611T -25.1 / 441T -49.3, 2026-11-18 실측) → 같은 깊이를
+        #   묶으려면 목표 z 에 이만큼 더한다 (441T ≈ -24). 범위 검사는 **더한 뒤**에 한다.
+        #   기본 0 = 기존 동작. z_tie_min_mm 도 함께 낮춰야 한다 (Z 바닥 z_max ≈ -137).
+        self.declare_parameter('z_tool_offset_mm', 0.0)
         # ── 결속건 ─────────────────────────────────────────────────────────
         # **기본이 꺼짐**이다. 켜는 것은 명시적 결정이어야 한다 — 되돌릴 수 없고
         # 작업영역 안에 사람이 있을 수 있다. 꺼져 있으면 단계는 지나가되
@@ -295,6 +301,7 @@ class TyingSequence(Node):
         self.z_lo = float(g('z_tie_min_mm').value)
         self.z_hi = float(g('z_tie_max_mm').value)
         self.gun_on = bool(g('gun_enabled').value)
+        self.z_tool_off = float(g('z_tool_offset_mm').value)
         # ⚠⚠ [2026-11-09] **Z 여유 높이도 결속마다 다시 읽는다.** 위 주석과 같은
         #   이유다 — 기동 때만 읽어서 `ros2 param set` 이 조용히 안 먹었다.
         #   이 값은 **배근 높이가 바뀌면 같이 바뀐다.** 현장에서 맞춰야 한다.
@@ -308,6 +315,8 @@ class TyingSequence(Node):
         if math.isnan(msg.x) or math.isnan(msg.y):
             return self._reject('결속 지점은 X·Y 가 둘 다 있어야 한다')
         z = float(msg.z) if not math.isnan(msg.z) else self.z_tie_default
+        if not math.isnan(z):
+            z += self.z_tool_off          # 공구별 깊이 보정 (기본 0)
         if not math.isnan(z) and not (self.z_lo <= z <= self.z_hi):
             return self._reject(
                 f'결속 깊이 z={z:.1f}mm 가 허용 범위 '
