@@ -53,3 +53,15 @@ SUBSYSTEM=="usb", ATTR{bDeviceClass}=="09", \
 # ── Orbbec 카메라 (2L 0673 · 305 0840, 벤더 전체) ───────────────────────
 SUBSYSTEM=="usb", ATTR{idVendor}=="2bc5", \
   TEST=="power/control", ATTR{power/control}="on"
+
+# ── Marvelmind 비컨 (STM32 VCP 0483:5740) ───────────────────────────────
+# ⚠ **예방 규칙이다** — 이 장치가 절전으로 사라지는 것을 관측한 적은 없다.
+#   넣는 근거: ① 이 기계는 같은 가지에서 카메라가 절전으로 통째로 사라진
+#   전력이 있다(위 측정). ② 2026-11-30 노트북 셋업에서 이 비컨에 이미
+#   `device descriptor read/64, error -71` 이 한 번 났다 — USB 계층에서
+#   말썽을 부린 이력이 있는 장치다. ③ 측위가 끊기면 자율작업이 작업영역을
+#   모르게 되는데, 그 증상은 "값이 안 온다" 뿐이라 원인 추적이 길다.
+#   대가는 대기 전력 몇 mW 다.
+# ⚠ 벤더(0483)는 STM32 일반이라 PID 까지 좁힌다.
+SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="5740", \
+  TEST=="power/control", ATTR{power/control}="on"

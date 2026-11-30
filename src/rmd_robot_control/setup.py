@@ -59,6 +59,11 @@ setup(
             # DDS 멀티캐스트 탐색이 막히는 일이 흔해서 HTTP(유니캐스트)로
             # 중계한다. 노트북에 ROS 2 를 깔 필요도 없다.
             'ui_bridge = rmd_robot_control.ui_bridge:main',
+            # L5 — Marvelmind 실내측위 브릿지. 비컨의 `flags` 비트0(좌표
+            # 불가)을 거부하고 — 그때 좌표가 (0,0,0) 으로 들어오므로 그냥
+            # 쓰면 '맵 원점으로 순간이동' 이 된다 — 끊김을 감시해 작업
+            # 좌표(mm)로 바꿔 넘긴다. 포즈 보정은 하지 않는다.
+            'marvelmind_bridge = rmd_robot_control.marvelmind_bridge:main',
         ],
     },
 )

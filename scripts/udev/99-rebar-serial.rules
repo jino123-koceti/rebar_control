@@ -27,3 +27,19 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", \
 #   연결한 뒤 `udevadm info -a -n /dev/ttyACM0` 로 실제 값을 확인하고 필요하면 좁힐 것.
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1ffb", \
   SYMLINK+="pololu_trigger", GROUP="dialout", MODE="0660"
+
+# ── Marvelmind 실내측위 비컨 (이동형 hedgehog) ───────────────────────────
+# ⚠⚠ **벤더만 보면 안 된다.** 비컨과 모뎀이 **둘 다 `0483:5740`**
+#   (STM32 Virtual ComPort) 다 — VID:PID 로는 구별되지 않는다. 모뎀을
+#   디버그용으로 젯슨에 꽂는 순간 심링크를 모뎀이 차지해 노드가 모뎀에서
+#   좌표를 기다리게 된다. 그래서 **시리얼로 못박는다.**
+#
+# 2026-11-30 실측 (장비에 꽂아 `udevadm info -q property -n /dev/ttyACM1` 로 확인):
+#   이동형 비컨 14번 (Super-Beacon-4, S/N 0A4417) → ATTRS{serial} 3378334C3330
+#   모뎀 51번 (Modem HW v5.1)                    → 206533795246
+#
+# ⚠ 비컨을 교체하면 이 시리얼이 바뀌어 심링크가 사라진다. 새 값 확인:
+#   udevadm info -a -n /dev/ttyACM1 | grep ATTRS{serial}
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", \
+  ATTRS{serial}=="3378334C3330", SYMLINK+="marvelmind_hedge", \
+  GROUP="dialout", MODE="0660"
