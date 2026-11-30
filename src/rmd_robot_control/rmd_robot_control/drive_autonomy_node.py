@@ -51,6 +51,7 @@ from std_msgs.msg import Empty, String
 from rebar_base_interfaces.msg import RebarGrid
 
 from rmd_robot_control.coverage_map import CoverageMap, FAILED as CELL_FAILED, TIED
+from rmd_robot_control.work_area import WorkArea
 from rmd_robot_control.coverage_reach import Reach
 from rmd_robot_control.run_log import RunLog
 from rmd_robot_control import reactive as rx
@@ -135,6 +136,17 @@ class DriveAutonomyNode(Node):
         #   자리로 장비가 갔다. 신뢰도 임계가 우연히 걸러 주던 것이다.
         self.declare_parameter('depth_min_mm', 330.0)
         self.declare_parameter('depth_max_mm', 660.0)
+        # ── 작업영역 (코너 티칭) ─────────────────────────────────────────
+        # 현장에서 "여기까지가 우리 구역" 이 도면으로 안 나올 때, 사람이 로봇을
+        #   네 모서리로 몰고 가 포즈를 찍어 경계로 쓴다 (`work_area.py`).
+        #   `/work_area/cmd` 에 `corner` → `done`.
+        # ⚠⚠ **티칭값은 호밍 원점 기준 누적 포즈다.** 재호밍하거나 로봇을
+        #   손으로 옮긴 뒤 옛 파일을 쓰면 **경계가 통째로 틀어진다.** 그래서
+        #   기동 때 불러오면 저장 시각을 경고로 찍는다 — 의심되면 다시 티칭.
+        #   그래도 기본을 '불러옴'으로 둔 이유: 이 노드는 죽으면 다시 뜨는데,
+        #   그때 경계가 **아예 없는** 것이 낡은 것보다 나쁘다 (제한이 사라진다).
+        self.declare_parameter('work_area_autoload', True)
+        self.declare_parameter('work_area_file', '')      # '' = data/work_area.yaml
 
         g = self.get_parameter
         self.dry_run = bool(g('dry_run').value)
@@ -155,6 +167,14 @@ class DriveAutonomyNode(Node):
 
         self.reach = Reach.from_files()
         self.map = CoverageMap(self.reach)
+
+        # 작업영역. `area` 가 None 이면 제한 없음 (지금까지와 같은 동작).
+        self.wa_file = str(g('work_area_file').value or '') or None
+        self.area = None
+        self.wa_taught = []          # 티칭 중인 포즈 모음
+        self.wa_session = False      # 이번 세션에 티칭한 것인가
+        if bool(g('work_area_autoload').value):
+            self._wa_load()
 
         self.state = IDLE
         self.plan = None
@@ -194,11 +214,15 @@ class DriveAutonomyNode(Node):
         self.pub_start = self.create_publisher(Empty, '/mission/start', 10)
         self.pub_abort = self.create_publisher(Empty, '/mission/abort', 10)
         self.pub_status = self.create_publisher(String, '/autonomy/status', 10)
+        self.pub_wa = self.create_publisher(String, '/work_area/status', 10)
 
         self.create_subscription(RebarGrid, '/rebar/crossings', self.on_grid, 10)
         self.create_subscription(String, '/plan/status', self.on_plan, 10)
         self.create_subscription(String, '/mission/status', self.on_mission, 10)
         self.create_subscription(String, '/autonomy/cmd', self.on_cmd, 10)
+        # 작업영역 티칭. `corner`(지금 포즈를 모서리로) / `done`(확정·저장) /
+        #   `clear`(해제) / `reload`(파일에서 다시) / `show`(상태만)
+        self.create_subscription(String, '/work_area/cmd', self.on_wa_cmd, 10)
         # 데크끝·장애물 판정. **이게 반응형의 눈이다** — "더 갈 수 있나" 가
         #   지도가 아니라 여기서 온다.
         self.create_subscription(String, '/deck_edge/status', self.on_deck, 10)
@@ -741,6 +765,107 @@ class DriveAutonomyNode(Node):
 
     # ── 상태 발행 ───────────────────────────────────────────────────────
 
+    # ── 작업영역 ────────────────────────────────────────────────────────
+    # 왜 여기 있나: 티칭의 입력은 **이 노드가 들고 있는 누적 포즈**
+    #   (`self.map.ru/rv`) 다. 다른 노드에서 하면 포즈를 또 받아와야 하고,
+    #   두 곳이 어긋나면 경계가 조용히 틀어진다.
+
+    def _wa_dict(self):
+        if self.area is None:
+            return {'set': False, 'teaching': len(self.wa_taught)}
+        du, dv = self.area.size()
+        return {
+            'set': True,
+            'u': [round(self.area.u_lo, 1), round(self.area.u_hi, 1)],
+            'v': [round(self.area.v_lo, 1), round(self.area.v_hi, 1)],
+            'size_mm': [round(du), round(dv)],
+            'taught_this_session': self.wa_session,
+            'inside': self.area.contains_pose(self.map.ru, self.map.rv),
+            'teaching': len(self.wa_taught),
+        }
+
+    def _wa_apply(self, why):
+        self.area.apply(self.map)
+        du, dv = self.area.size()
+        self.get_logger().warning(
+            f'작업영역 {why} — U {self.area.u_lo:.0f}~{self.area.u_hi:.0f} · '
+            f'V {self.area.v_lo:.0f}~{self.area.v_hi:.0f} '
+            f'({du:.0f}×{dv:.0f}mm)')
+        for w in self.area.warnings():
+            self.get_logger().warning(f'   ⚠ {w}')
+        if not self.area.contains_pose(self.map.ru, self.map.rv):
+            # 막지는 않는다 — `FreeSpace.move_ok` 에 탈출 경로가 있어서
+            #   "설 수 없는 자리" 에서도 들어오는 이동은 허용된다.
+            self.get_logger().error(
+                f'   ★ 지금 포즈 ({self.map.ru:.0f}, {self.map.rv:.0f}) 가 '
+                f'작업영역 **밖**이다 — 먼저 안으로 들어와야 한다')
+
+    def _wa_load(self):
+        try:
+            area = WorkArea.load(self.wa_file)
+        except Exception as e:
+            self.get_logger().error(f'작업영역 파일을 못 읽었다 — {e}')
+            return False
+        if area is None:
+            self.get_logger().info('작업영역 파일 없음 — 제한 없이 돈다 '
+                                   '(`/work_area/cmd corner` 로 티칭)')
+            return False
+        self.area, self.wa_session = area, False
+        self._wa_apply('파일에서 불러옴')
+        # ⚠ 낡은 파일이 가장 위험하다. 저장 시각을 반드시 보여 준다.
+        self.get_logger().error(
+            '   ★ 이 값은 **옛 세션의 누적 포즈 기준**이다. 그 뒤 재호밍했거나 '
+            '로봇을 손으로 옮겼다면 경계가 틀어져 있다 → `/work_area/cmd clear` '
+            '후 다시 티칭할 것')
+        return True
+
+    def on_wa_cmd(self, msg):
+        cmd = msg.data.strip().lower()
+        if cmd == 'corner':
+            if self.state != IDLE:
+                self.get_logger().warning(
+                    f'티칭은 멈춘 상태에서 — 지금 {self.state}')
+                return
+            p = (self.map.ru, self.map.rv)
+            self.wa_taught.append(p)
+            self.get_logger().warning(
+                f'모서리 {len(self.wa_taught)}: ({p[0]:.0f}, {p[1]:.0f})mm '
+                f'— 2점 이상 모이면 `done`')
+        elif cmd == 'done':
+            try:
+                self.area = WorkArea.from_poses(self.wa_taught)
+            except ValueError as e:
+                return self.get_logger().error(f'작업영역 확정 실패 — {e}')
+            self.wa_session = True
+            self.wa_taught = []
+            self._wa_apply('티칭 확정')
+            try:
+                path = self.area.save(self.wa_file)
+                self.get_logger().info(f'   저장: {path}')
+            except Exception as e:
+                self.get_logger().error(f'   저장 실패 (경계는 적용됨) — {e}')
+        elif cmd == 'clear':
+            self.wa_taught = []
+            if self.area is None:
+                return self.get_logger().info('작업영역이 이미 없다')
+            self.area = None
+            self.wa_session = False
+            # 울타리·에지·울타리로 막힌 셀을 전부 되돌린다 (실제 장애물은 남는다)
+            from rmd_robot_control.work_area import release as wa_release
+            n = wa_release(self.map)
+            self.get_logger().warning(
+                f'작업영역 해제 (사각 {n["rects"]} · 에지 {n["edges"]} · '
+                f'셀 {n["cells"]} 복구) — ★ 이제 경계 제한이 없다 '
+                '(데크끝·범퍼만 남는다)')
+        elif cmd == 'reload':
+            self.wa_taught = []
+            self._wa_load()
+        elif cmd == 'show':
+            self.get_logger().info(f'작업영역: {self._wa_dict()}')
+        else:
+            self.get_logger().warning(
+                f"모르는 명령 '{cmd}' — corner|done|clear|reload|show")
+
     def publish_status(self):
         self.pub_status.publish(String(data=json.dumps({
             'state': self.state,
@@ -750,7 +875,10 @@ class DriveAutonomyNode(Node):
             'cells': self.map.counts(),
             'mission': self.mission,
             'mission_phase': self.phase,
+            'work_area': self._wa_dict(),
         }, ensure_ascii=False)))
+        self.pub_wa.publish(String(data=json.dumps(
+            self._wa_dict(), ensure_ascii=False)))
 
 
 def main(args=None):

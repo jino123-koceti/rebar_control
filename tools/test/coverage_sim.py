@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', '..', 'src', 'rmd_robot_control'))
 from rmd_robot_control.coverage_map import (      # noqa: E402
     CoverageMap, Reach, Cost, LAT_MM_PER_TURN, TIED, FAILED, BLOCKED)
+from rmd_robot_control.work_area import WorkArea   # noqa: E402
 
 
 class World:
@@ -101,9 +102,17 @@ class World:
         return mm + (self.rng.gauss(0.0, self.sigma) if self.sigma else 0.0)
 
 
-def run(world, reach, label, start, name_of=None, max_stops=200, verbose=False):
+def run(world, reach, label, start, name_of=None, max_stops=200, verbose=False,
+        area=None):
     cm = CoverageMap(reach, cost=Cost())
     cm.ru, cm.rv = start
+    # 작업영역(코너 티칭)이 있으면 울타리를 세운다. 데크끝(`set_edge`)과
+    #   **같이** 걸린다 — `coverage_map.edge` 키에 출처가 들어 있어 서로
+    #   덮지 않고 교집합이 된다.
+    if area is not None:
+        area.apply(cm)
+        print(f'   {area}')
+    out_max = 0.0            # 추정 포즈가 영역을 벗어난 최대량 (mm)
     fov = cm.fov
     visited, n_tied, n_fail = [], 0, 0
     trace = {'stops': [], 'cells': {}, 'lat': 0, 'drive_mm': 0.0, 'cost_s': 0.0}
@@ -128,6 +137,8 @@ def run(world, reach, label, start, name_of=None, max_stops=200, verbose=False):
 
         here = name_of(cm.ru, cm.rv) if name_of else f'({cm.ru:+.0f},{cm.rv:+.0f})'
         visited.append(here + ('*' if done else ''))
+        if area is not None:
+            out_max = max(out_max, _outside_by(area, cm.ru, cm.rv))
         trace['stops'].append({'pose': (cm.ru, cm.rv), 'tied': done, 'fail': fail})
         if verbose:
             print(f'  [{step:2d}] {here:>12s}  검출 {info["n"]:2d}(신규 {info.get("new",0):2d})'
@@ -161,6 +172,10 @@ def run(world, reach, label, start, name_of=None, max_stops=200, verbose=False):
            if not cm.space.occupiable(*s_['pose'])]
     if bad:
         print(f'  ★★ 설 수 없는 자리에 선 정차지 {bad} — 감지 거리나 계획이 틀렸다')
+    if area is not None:
+        # 울타리가 샜는지 — 정렬 보정(수십 mm)보다 크면 문제다
+        verdict = 'OK' if out_max <= 60.0 else '★ 울타리가 샜다'
+        print(f'  작업영역 이탈 최대 {out_max:.0f}mm  {verdict}')
     cnt = cm.counts()
     print(f'  정차 {len(visited)}회 · 결속 {n_tied}/{len(world.pts)} · 실패 {n_fail}')
     print(f'  방문: {" ".join(visited)}')
@@ -173,7 +188,8 @@ def run(world, reach, label, start, name_of=None, max_stops=200, verbose=False):
         for c in missed:
             g.setdefault(_why_missed(cm, c), []).append(c)
         if g.get('body'):
-            print(f'  · 도달 불가 {len(g["body"])}점 — 그 자리에 **몸체가 안 들어간다** (기둥 옆)')
+            print(f'  · 도달 불가 {len(g["body"])}점 — 그 자리에 **몸체가 안 들어간다**'
+                  f'{" (작업영역 밖)" if area is not None else " (기둥 옆)"}')
         if g.get('lattice'):
             print(f'  · 격자 위상 {len(g["lattice"])}점 — 설 자리는 있는데 '
                   f'**횡이동 50mm 격자에 안 맞는다**')
@@ -186,6 +202,19 @@ def run(world, reach, label, start, name_of=None, max_stops=200, verbose=False):
                             fail=n_fail + n_blk, lat=trace['lat'],
                             drive_mm=trace['drive_mm'], cost_s=trace['cost_s'])
     return visited, cm, trace
+
+
+def _outside_by(area, ru, rv):
+    """추정 포즈가 작업영역을 벗어난 양 (mm). 안이면 0.
+
+    ⚠ 0 이 아닐 수 있다. 플래너는 영역 안만 계획하지만, `observe` 의 **격자
+      정렬이 포즈를 되돌리면**(`self.ru -= shift`) 추정값이 경계를 살짝 넘을
+      수 있다. 그래서 하드 실패로 보지 않고 **최대 이탈량을 보고**한다 —
+      보정량(수십 mm)보다 크게 벗어나면 그건 울타리가 샌 것이다.
+    """
+    du = max(area.u_lo - ru, ru - area.u_hi, 0.0)
+    dv = max(area.v_lo - rv, rv - area.v_hi, 0.0)
+    return max(du, dv)
 
 
 def _state_at(world, cm, tol=90.0):
@@ -388,18 +417,6 @@ def scn_field(reach, blocked_rect=None):
 
 
 def scn_bed(reach, w_mm=4200.0, h_mm=3000.0, pitch=200.0):
-    """**테스트베드 실제 치수** — 4200 × 3000mm, 배근 200mm (22열 × 16행 = 352점).
-
-    장애물 없는 깨끗한 판이다. 한 정차에 3열 × 2행 = 6점이 닿으므로
-    열 22 → 8묶음, 행 16 → 8레인 → 정차 64회가 기하학적 최소다.
-    """
-    us = [i * pitch for i in range(int(w_mm / pitch) + 1)]
-    vs = [j * pitch for j in range(int(h_mm / pitch) + 1)]
-    w = World(us, vs, drive_sigma=3.0)
-    return w, None, _start_corner(reach, us[0], vs[0], w)
-
-
-def scn_bed(reach, w_mm=4200.0, h_mm=3000.0, pitch=200.0):
     """**테스트베드 실제 치수** — 4200 x 3000mm, 배근 200mm (22열 x 16행 = 352점).
 
     장애물 없는 깨끗한 판이다. 한 정차에 3열 x 2행 = 6점이 닿으므로
@@ -409,6 +426,27 @@ def scn_bed(reach, w_mm=4200.0, h_mm=3000.0, pitch=200.0):
     vs = [j * pitch for j in range(int(round(h_mm / pitch)) + 1)]
     w = World(us, vs, drive_sigma=3.0)
     return w, None, _start_corner(reach, us[0], vs[0], w)
+
+
+def scn_area(reach, w_mm=4200.0, h_mm=3000.0, pitch=200.0,
+             area_u=1500.0, area_v=1000.0):
+    """**배근은 넓은데 작업영역만 우리 구역** — 코너 티칭(`work_area`) 검증.
+
+    왜 필요한가: 현장에서 "여기까지가 우리 구역" 이 도면으로 안 나오는 경우가
+    있다. 사람이 로봇을 네 모서리로 몰아 포즈를 찍고 그 안에서만 돌게 한다.
+    여기서 보려는 것은 두 가지다 —
+      ① 울타리 밖으로 **나가지 않는가** (이탈 최대량)
+      ② 영역 안은 **다 묶는가** (울타리가 과하게 조여 안쪽을 죽이지 않는가)
+
+    배근은 판 전체에 깔아 두고 영역만 좁힌다. 그래서 결속 수가 전체보다
+    작은 것이 **정상**이다 — 영역 밖 교차점은 남는 게 맞다.
+    """
+    us = [i * pitch for i in range(int(round(w_mm / pitch)) + 1)]
+    vs = [j * pitch for j in range(int(round(h_mm / pitch)) + 1)]
+    w = World(us, vs, drive_sigma=3.0)
+    start = _start_corner(reach, us[0], vs[0], w)
+    area = WorkArea(start[0], start[0] + area_u, start[1], start[1] + area_v)
+    return w, None, start, area
 
 
 def scn_wall(reach, where='mid', pitch=200.0, col=300.0):
@@ -505,8 +543,6 @@ def main():
     todo = []
     if a.only in ('', 'bed'):
         todo += [('테스트베드 4200 x 3000mm · 배근 200mm', scn_bed(reach))]
-    if a.only in ('', 'bed'):
-        todo += [('테스트베드 4200 x 3000mm · 배근 200mm', scn_bed(reach))]
     if a.only in ('', 'wall'):
         todo += [('현실 배근 15x11 + 기둥(끝쪽)', scn_wall(reach, 'end')),
                  ('현실 배근 15x11 + 기둥(한가운데)', scn_wall(reach, 'mid'))]
@@ -517,6 +553,11 @@ def main():
     if a.only in ('', 'gap'):
         todo += [('기둥 사이 틈 1300mm — 통과', scn_gap(reach, 1300.0)),
                  ('기둥 사이 틈 850mm — 못 지나감', scn_gap(reach, 850.0))]
+    if a.only in ('', 'area'):
+        todo += [('작업영역 1500 x 1000mm (배근은 4200 x 3000) — 코너 티칭',
+                  scn_area(reach)),
+                 ('작업영역이 주행 1보보다 좁다 600 x 300mm',
+                  scn_area(reach, area_u=600.0, area_v=300.0))]
 
     plot = None
     if a.plot:
@@ -524,8 +565,12 @@ def main():
         import coverage_plot as plot
 
     saved = []
-    for label, (w, name_of, start) in todo:
-        _v, _cm, tr = run(w, reach, label, start, name_of=name_of, verbose=a.verbose)
+    for label, scn in todo:
+        # 시나리오는 (world, name_of, start) 또는 +(area) 4튜플이다
+        w, name_of, start = scn[0], scn[1], scn[2]
+        area = scn[3] if len(scn) > 3 else None
+        _v, _cm, tr = run(w, reach, label, start, name_of=name_of,
+                          verbose=a.verbose, area=area)
         if plot:
             fn = os.path.join(a.plot, 'coverage_' + _slug(label) + '.png')
             saved.append(plot.save_one(w, tr, b, label, fn, note=_note(tr)))

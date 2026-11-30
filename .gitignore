@@ -67,3 +67,12 @@ data/vision/gunsurvey/
 data/vision/snapshot_*.png
 data/vision/gun_view_*.png
 data/vision/detect_debug.png
+
+# 작업영역 코너 티칭 결과 — **현장·세션마다 다르다.**
+#   누적 포즈 기준이라 다른 세션에서 쓰면 경계가 틀어진다 (파일 머리말 참고).
+#   커밋하면 낡은 경계가 따라다니므로 저장소에 넣지 않는다.
+data/work_area.yaml
+
+# Marvelmind 맵→작업 변환 — **맵 freeze·삼각대 배치·호밍 원점마다 다르다.**
+#   현장에서 다시 맞추는 값이라 저장소에 넣지 않는다 (파일 머리말 참고).
+data/marvelmind_frame.yaml

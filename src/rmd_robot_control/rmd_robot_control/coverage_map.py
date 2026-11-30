@@ -192,7 +192,14 @@ class CoverageMap:
         #   배근은 주기적이고 데크는 이어지므로 3칸 외삽은 안전하다 — 끝은
         #   `set_edge` 와 `empty` 가 닫는다.
         self.explore_ring = explore_ring
-        self.edge = {}             # (축, 부호) → 그 너머는 데크 밖이다
+        # (축, 부호, 출처) → (값, 출처). 그 너머는 가면 안 되는 곳이다.
+        # ⚠⚠ [2026-11-30] 키에 **출처를 넣었다.** 전에는 `(축, 부호)` 하나라
+        #   출처가 둘이면 서로를 덮었다 — 데크끝(센서가 찾은 물리적 사실)과
+        #   작업영역(사람이 정한 경계)이 같은 칸을 다퉈, 나중에 쓴 쪽이 이기며
+        #   더 엄한 제한이 조용히 사라졌다. `_past_edge` 는 **어느 하나라도**
+        #   넘으면 막으므로, 출처를 갈라 두면 둘이 자동으로 교집합이 된다.
+        #   같은 출처의 새 관측은 여전히 옛 값을 대체한다 (키가 같다).
+        self.edge = {}
         self.miss = {}             # 격자키 → 시야 안인데 안 보인 횟수
         # 피치를 아직 못 잰 축에서 쓰는 **탐침 보폭**. 시야 폭의 60% —
         # 겹침을 남겨 두어야 경계에 걸친 교차점을 놓치지 않는다.
@@ -452,7 +459,7 @@ class CoverageMap:
         막는다면, 이쪽은 **아직 안 본 곳**을 막는다 — 둘 다 필요하다.
         안 그러면 플래너가 데크 밖으로 계속 보러 나가자고 한다.
         """
-        self.edge[(axis, int(sign))] = (float(value), why)
+        self.edge[(axis, int(sign), str(why))] = (float(value), why)
         return self.block_beyond(axis, value, sign, why)
 
     def block_beyond(self, axis, value, sign, why='데크 끝'):
@@ -540,7 +547,7 @@ class CoverageMap:
         return [(k, uv) for k, uv in out.items()]
 
     def _past_edge(self, u, v):
-        for (axis, sign), (val, _why) in self.edge.items():
+        for (axis, sign, _src), (val, _why) in self.edge.items():
             x = u if axis == 'u' else v
             if (x - val) * sign > 0:
                 return True
