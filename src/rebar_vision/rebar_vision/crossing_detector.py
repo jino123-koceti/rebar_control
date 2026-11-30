@@ -17,7 +17,11 @@
 ## 모델
 
 RF-DETR Medium (`cameras.yaml` 의 `model:`). **YOLO 가 아니다.**
-클래스는 `['_', 'crossing', 'tie', 'untie']` — 인덱스가 1부터다.
+클래스 이름과 **순서**는 `cameras.yaml` 의 `model.class_names` 가 유일한 출처다.
+⚠ 체크포인트가 이름을 안 들고 있으므로 코드/설정이 순서를 줘야 한다. 모델을
+  바꾸면 **반드시 같이 바꾼다** — 순서가 틀리면 라벨이 조용히 뒤바뀐다.
+  2026-09-30 모델: `['_', 'crossing', 'tie', 'untie']` (클래스 머리 4)
+  2026-11-11 모델: `['crossing', 'tie', 'untie', '_']` (클래스 머리 5)
 
 **tie/untie 를 가리지 않는다.** 운용 방침이 "이중결속이더라도 결속하는 게 맞다" 이므로,
 검출된 지점은 클래스와 무관하게 전부 결속 대상으로 본다. 같은 점에 tie·untie 가
@@ -84,7 +88,20 @@ class CrossingDetector(Node):
         #   가정이 깨진다 — 상부근과 하부근이 70~75mm 로 겹쳐 보이는 자리에서
         #   **결속대상 상부근 교차점 2개**를 신뢰도만 보고 버렸다 (사용자 정답과 대조).
         #   원래 목적(하부근 교차점 억제)도 제대로 못 했다. 층 구분은 층 판정이 맡는다.
-        self.declare_parameter('grid_spacing_mm', 0.0)
+        # ⚠⚠ [2026-11-30] 0 → **200 으로 되살렸다.** 위에서 끈 사유가 사라졌다 —
+        #   그때는 층을 가를 수단이 `layer_ratio_min`(비율) 뿐이었고 그마저 꺼져
+        #   있어서, 중복 제거가 상·하부근 쌍(70~75mm)을 신뢰도만 보고 합쳤다.
+        #   지금은 `drop_lower_layer`(프레임 모델 기반, 2026-11-18 추가)가 **이
+        #   중복 제거보다 먼저** 하부근을 빼낸다. 남은 것이 전부 상부근이면
+        #   100mm 안에 있는 두 점은 같은 교차점일 수밖에 없다.
+        #   실측 근거 (2026-11-30, 13점):
+        #       중복 쌍      32 · 45 · 50mm   (이전 기록 51~59mm)
+        #       실제 이웃   162 · 176 · 195mm
+        #     → 두 구간 사이가 비어 있다. lim=100mm 는 아래로 1.7배, 위로 1.6배 여유.
+        #   ⚠ **층 분리가 실제로 돌았을 때만 적용한다** (아래 `drop_on` 검사).
+        #     프레임 모델이 실패하면 하부근이 남아 있어 위의 2026-10-20 고장이
+        #     그대로 재현된다 — 그때는 중복 제거를 건너뛴다.
+        self.declare_parameter('grid_spacing_mm', 200.0)
         # ⚠ **상부근만 남긴다** (2026-10-20 추가). 깊이로 층을 갈라 상부근
         #   띠에 걸친 검출만 내보낸다. 간격 필터(위)가 하려다 못 한 일을
         #   여기서 제대로 한다 — 층은 신뢰도가 아니라 **높이**로 갈린다.
@@ -196,6 +213,40 @@ class CrossingDetector(Node):
         #   기본 꺼짐. 프레임 모델이 실패하면 아무것도 빼지 않는다.
         self.declare_parameter('drop_lower_layer', True)  # [2026-11-18 RB441T 기본값]
         self.declare_parameter('drop_below_mm', 50.0)
+        # ── 교차점 모양 판정 (PCA) [2026-11-30] ───────────────────────────
+        # ⚠⚠ **층 높이만으로는 못 거르는 가짜가 있다.** 상부 가로근과 **하부**
+        #   세로근이 만나는 자리는 영상에서 교차로 보이고, 검출점 높이도
+        #   상부근이라 `drop_lower_layer` 를 통과한다. 그런데 결속 대상이
+        #   아니다 — 두 철근이 다른 층이라 묶이지 않는다 (2026-11-30 실장비에서
+        #   사용자가 이 유형을 지목했다).
+        # 어떻게 가르나 (ref/student 의 PCA 아이디어): 검출점 둘레에서
+        #   **같은 층 화소만** 남기면, 진짜 교차점은 **십자**라 두 방향 분산이
+        #   비슷하고(비율 ~1), 가짜는 가로근 **한 줄**만 남아 선이 된다(비율 큼).
+        #   2x2 공분산 고유값 비율 l1/l2 로 재고 임계 이하만 남긴다.
+        # ⚠⚠ **기준면은 검출점 자신의 높이다.** 전역 상부근 띠(`hb`)를 쓰면
+        #   안 된다 — 화면 위치에 따라 철근이 117~155mm 로 흔들려 24mm 틀리고,
+        #   크롭에 결속건이 들어오면 분위수 기준면이 235mm 로 오염된다.
+        #   둘 다 2026-11-30 에 실제로 겪었고, 검출점 높이로 바꾸니 세 점이
+        #   130~132mm 로 일관됐다.
+        # ⚠ 크롭은 **120px 이하**. 160px 에서는 가장자리의 엉뚱한 세로 조각이
+        #   섞여 가짜가 2.45 까지 내려온다 (아래 실측 참고).
+        # ⚠⚠ **임계는 학생 코드의 2.0 이 아니라 10 이다.** 2026-11-30 라벨
+        #   11점(진짜 10 · 가짜 1, crop 100 · band 18) 실측:
+        #       진짜  1.12 1.16 1.21 1.34 1.73 1.94 1.99 2.10 4.61 5.05
+        #       가짜  29.6
+        #     → 5.05 와 29.6 사이가 **완전히 비어 있다**(5.9배). 10 이면 양쪽
+        #       2배씩 여유다. 임계 스윕: 6~20 전부 11/11 정답.
+        #   ⚠ 학생 값 **2.0 을 그대로 쓰면 진짜를 3/10 버린다**(30%). 그쪽
+        #     장비는 깊이 품질과 거리가 달라 분포가 다른 것으로 보인다 —
+        #     남의 임계를 그대로 가져오지 말 것.
+        # ⚠⚠ **기본 꺼짐.** 가짜 표본이 **1개뿐**이라 임계 상한의 근거가 약하다.
+        #   그리고 진짜 교차점에서 한쪽 철근 깊이가 통째로 빠지면 선으로 보여
+        #   버려질 수 있는데, 그 오류는 아직 관측하지 못했다. 가짜를 더 모아
+        #   확인한 뒤에 켤 것.
+        self.declare_parameter('cross_pca_on', False)
+        self.declare_parameter('cross_pca_thr', 10.0)
+        self.declare_parameter('cross_pca_crop_px', 100)
+        self.declare_parameter('cross_pca_band_mm', 18.0)
         self.grid_info_pub = self.create_publisher(String, '/rebar/grid_info', 10)
 
         self.R, self.t = None, None
@@ -486,10 +537,33 @@ class CrossingDetector(Node):
         dets = self._layer_filter(dets, dimg, scale)
         n_layer_ok = len(dets)
 
+        # 교차점 모양 판정 (PCA). ⚠ 프레임 모델이 있어야 층 높이를 낼 수 있다.
+        n_pca = 0
+        if bool(g('cross_pca_on').value) and fm is not None and dets:
+            dets, pca_out = self._cross_pca(dets, dimg, scale, fm)
+            n_pca = len(pca_out)
+            if pca_out:
+                self.get_logger().warning(
+                    f"모양 판정 {n_pca}개 제외 (PCA > "
+                    f"{float(g('cross_pca_thr').value):.1f} = 십자가 아니라 선): "
+                    + ", ".join(f"({d.pixel_u},{d.pixel_v}) {r:.1f}"
+                                for d, r in pca_out))
+        elif bool(g('cross_pca_on').value) and fm is None:
+            self.get_logger().warning('모양 판정 건너뜀 — 프레임 모델 실패')
+
         # 배근 간격의 **절반**보다 가까운 검출끼리는 한 점으로 본다 (위 주석).
         #   신뢰도가 높은 쪽을 남긴다 — 낮은 쪽이 오검출일 확률이 높다.
         #   ⚠ **조용히 버리지 않는다.** 왜 점이 줄었는지 로그에 남아야 사람이 안다.
-        if self.grid_mm > 0 and len(dets) > 1:
+        # ⚠⚠ **`drop_on` 을 함께 본다.** 층 분리가 안 돈 상태에서 이 제거를 걸면
+        #   상·하부근 쌍(70~75mm)을 합치면서 **하부근을 남길 수 있다** —
+        #   2026-10-20 에 실제로 그래서 껐다 (위 파라미터 주석).
+        if self.grid_mm > 0 and len(dets) > 1 and not drop_on:
+            self.get_logger().warning(
+                f"간격 중복 제거 건너뜀 — 층 분리가 돌지 않았다 "
+                f"(프레임 모델 {'실패' if fm is None else '정상'}, "
+                f"drop_lower_layer {'켬' if bool(g('drop_lower_layer').value) else '끔'}). "
+                f"하부근이 섞여 있을 수 있어 신뢰도로 합치면 위험하다")
+        elif self.grid_mm > 0 and len(dets) > 1:
             lim = self.grid_mm / 2.0
             keep, dropped = [], []
             for d in sorted(dets, key=lambda e: -e.confidence):
@@ -516,8 +590,69 @@ class CrossingDetector(Node):
         # 어디서 줄었는지 한 줄로 보인다 — 뭉뚱그리면 원인을 못 찾는다
         self._status(
             f"검출 {total}개 → 깊이 {n_depth_ok}개 → 상부근 {n_layer_ok}개"
-            f" → 출력 {len(dets)}개, 좌표계 {frame}")
+            + (f" → 모양 {n_layer_ok - n_pca}개" if n_pca else "")
+            + f" → 출력 {len(dets)}개, 좌표계 {frame}")
         self._debug_png(bgr, merged, dets, scale, dimg)
+
+    def _cross_pca(self, dets, dimg, scale, fm):
+        """교차점 모양 판정 — 같은 층 화소가 **십자인가 선인가**. (남길 것, 버린 것)
+
+        근거와 실측은 `cross_pca_on` 파라미터 주석에. 요지는 두 가지다 —
+        기준면은 **검출점 자신의 높이**이고, 크롭은 **120px 이하**여야 한다.
+        """
+        g = self.get_parameter
+        thr = float(g('cross_pca_thr').value)
+        crop = int(g('cross_pca_crop_px').value)
+        band = float(g('cross_pca_band_mm').value)
+        fx, fy, cx, cy = (self.K[0] * scale[0], self.K[1] * scale[1],
+                          self.K[2] * scale[0], self.K[3] * scale[1])
+        d = np.asarray(dimg, np.float32)
+        dh, dw = d.shape[:2]
+        keep, dropped = [], []
+        for det in dets:
+            u0 = int(round(det.pixel_u * scale[0]))
+            v0 = int(round(det.pixel_v * scale[1]))
+            # 기준면 — 검출점 둘레 7화소 깊이 중앙값으로 낸 높이
+            w = 7
+            s0 = d[max(0, v0 - w):v0 + w, max(0, u0 - w):u0 + w]
+            s0 = s0[s0 > 0]
+            if len(s0) < 5:
+                keep.append(det)                 # 깊이가 없으면 **판정하지 않는다**
+                continue
+            z0 = float(np.median(s0))
+            h0 = float(np.array([(u0 - cx) * z0 / fx, (v0 - cy) * z0 / fy, z0])
+                       @ fm['n'] + fm['d0'])
+            c2 = max(8, int(round(crop * scale[0])) // 2)
+            x0, x1 = max(0, u0 - c2), min(dw, u0 + c2)
+            y0, y1 = max(0, v0 - c2), min(dh, v0 + c2)
+            sub = d[y0:y1, x0:x1]
+            vv, uu = np.nonzero(sub > 0)
+            if len(uu) < 10:
+                keep.append(det)
+                continue
+            D = sub[vv, uu]
+            U, V = uu + x0, vv + y0
+            P = np.stack([(U - cx) * D / fx, (V - cy) * D / fy, D], 1)
+            h = P @ fm['n'] + fm['d0']
+            m = np.abs(h - h0) < band
+            if int(m.sum()) < 3:
+                keep.append(det)
+                continue
+            xs, ys = U[m].astype(float), V[m].astype(float)
+            a, b2 = xs.var(), ys.var()
+            cxy = ((xs - xs.mean()) * (ys - ys.mean())).mean()
+            half = 0.5 * (a + b2)
+            diff = float(np.sqrt(0.25 * (a - b2) ** 2 + cxy ** 2))
+            l1, l2 = half + diff, half - diff
+            r = (l1 / l2) if l2 > 1e-6 else float('inf')
+            # ⚠ **메시지 객체에 속성을 붙이지 않는다.** `RebarDetection` 은
+            #   `__slots__` 이 있어 `det._pca = r` 이 AttributeError 로 터진다
+            #   (2026-11-30 에 노드가 이걸로 죽었다). 비율은 따로 들고 나간다.
+            if r <= thr:
+                keep.append(det)
+            else:
+                dropped.append((det, r))
+        return keep, dropped
 
     def _layer_filter(self, dets, dimg, scale):
         """상부근 띠에 걸친 검출만 남긴다. `layer_ratio_min` 이 0 이면 끈다.
