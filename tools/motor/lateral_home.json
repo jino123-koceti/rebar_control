@@ -6,9 +6,9 @@
     "home_enc_single": 48551
   },
   "0x144": {
-    "home_angle": -102.3,
+    "home_angle": 16.64,
     "sign": -1,
     "name": "횡이동 #2",
-    "home_enc_single": 123256
+    "home_enc_single": 209876
   }
 }
