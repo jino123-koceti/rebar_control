@@ -908,6 +908,22 @@ def generate_launch_description():
             'refine_roi_gun': [590, 0, 920, 230],
             'refine_plane_svd': True,
             'refine_band_auto': True,
+            # ── [2026-12-02] 교차점 후보정 v2. docs/design/REFINE_v2_20261202.md ──
+            # v1 은 fm['Q'](평면용 ROI·3칸 솎음)를 써서 가장자리에서 점이 없다 —
+            #   실측 12점 중 4점만 성공(실결속 로그도 1/16점). v2 는 검출 화소
+            #   주변을 원해상도로 다시 읽어 24/24 성공했다.
+            # leave-one-SCENE-out (처음 보는 자리): X 8.13 → 5.95, Y 5.38 → 3.88mm
+            # ⚠⚠ **stage_camera.yaml 의 b 와 한 쌍이다.** v1 로 되돌리면 b 도
+            #   backup_20261202_recal/stage_camera_before_v2.yaml 로 되돌리고
+            #   tying_planner 의 roll_fix_on 을 다시 켤 것.
+            # ⚠ max 25mm 는 트러스 가닥 간격(30~40mm)보다 작지만 여유가 크지
+            #   않다. 옆 가닥으로 건너뛰는지 grid_info 의 move_mm 로 지켜볼 것.
+            'local_refine_mode': 'v2',
+            'local_refine_apply': True,
+            'local_refine_max_mm': 25.0,
+            # 작업영역 밖 검출 제외. ⚠ 평면용 refine_roi_poly 보다 **넓은** 다각형이다.
+            'drop_outside_roi': True,
+            'detect_roi_poly': [330, 30, 990, 30, 1180, 640, 110, 640],
         }],
         condition=IfCondition(LaunchConfiguration('use_camera')),
         respawn=True, respawn_delay=5.0,

@@ -162,7 +162,11 @@ class TyingPlanner(Node):
         self.declare_parameter('grid_info_max_age_sec', 20.0)
         # ---- 평면 roll → Y 보정 (2026-12-02). 상세는 `_roll_fix_y` 주석 ----
         #   ⚠ stage_camera.yaml 의 b 와 한 쌍이다. 끄면 b 도 되돌릴 것.
-        self.declare_parameter('roll_fix_on', True)
+        # [2026-12-02 5차] **True → False.** 후보정 v2 를 켜면서 껐다.
+        #   자리별 Y 편향의 주범은 평면 기울기가 아니라 트러스 가닥 선택이었고,
+        #   v2 가 그것을 없앤다. 롤 항을 남기면 leave-one-SCENE-out Y 가
+        #   3.88 → 6.58mm 로 **나빠진다**. v2 를 끄면 다시 켤 것 (b 와 한 쌍).
+        self.declare_parameter('roll_fix_on', False)
         # [2026-12-02 4차] **-10.73 → -8.60, 기준 1.578 → 1.139.**
         #   앞 값은 A 모드 롤(프레임 레일 기준, 1회 측정, 시드 잡음 sigma
         #   0.19~0.27도)로 맞춘 것이고, 장면 하나가 0.45도 어긋난 이상치였다.

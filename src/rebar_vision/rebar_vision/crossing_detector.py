@@ -202,6 +202,18 @@ class CrossingDetector(Node):
         #   배근 방향(`dir1_cam`)은 `tying_planner` 의 `diag_mode` 가 집게를 배근 대각에 맞추는 데 쓴다.
         self.declare_parameter('local_refine', True)  # [2026-11-18 RB441T 기본값] 기록만 (apply 는 꺼짐) — drop_lower_layer·대각이 쓴다
         self.declare_parameter('local_refine_apply', False)
+        # [2026-12-02] 후보정 v2. docs/design/REFINE_v2_20261202.md
+        # ⚠⚠ **v2 는 캘리 모델의 입력 좌표를 바꾼다.** 화소 깊이로 맞춘 기존
+        #   stage_camera.yaml 의 A·b 에 v2 좌표를 넣으면 안 된다 — 켤 때는
+        #   v2 좌표로 A·b 를 반드시 다시 맞추고, 롤→Y 보정은 끈다
+        #   (자리별 Y 편향이 v2 로 사라지므로 롤 항이 없는 것을 고치려 든다).
+        # v1 이 왜 모자란가: fm['Q'](평면용 ROI·3칸 솎음)를 써서 가장자리에서
+        #   점이 없다 — 실측 12점 중 4점만 성공, 실결속 로그도 1/16점이었다.
+        self.declare_parameter('local_refine_mode', 'v1')   # v1 | v2
+        # 작업영역 밖 검출 제외. ⚠ **평면용 refine_roi_poly 로 거르면 안 된다** —
+        #   일부러 좁게 잡은 다각형이라 정상 교차점까지 빠진다 (13개 중 5개만 남음).
+        self.declare_parameter('drop_outside_roi', False)
+        self.declare_parameter('detect_roi_poly', [330, 30, 990, 30, 1180, 640, 110, 640])
         self.declare_parameter('local_refine_max_mm', 8.0)    # 이보다 많이 옮기면 RF-DETR 값 유지 (이중 배근 등)
         self.declare_parameter('local_refine_radius_mm', 60.0)
         self.declare_parameter('refine_band_mm', [135.0, 190.0])   # 데크 위 상부근 높이 띠 (실측 167~173)
@@ -509,6 +521,16 @@ class CrossingDetector(Node):
         drop_on = fm is not None and bool(g('drop_lower_layer').value)
         drop_lim = float(g('drop_below_mm').value)
         n_low = 0
+        # 작업영역 밖 검출 제외 (평면용 refine_roi_poly 와 **다른** 넓은 다각형)
+        n_out = 0
+        drop_roi = None
+        if bool(g('drop_outside_roi').value):
+            dp = [int(x) for x in (g('detect_roi_poly').value or [])]
+            if len(dp) >= 6:
+                drop_roi = np.array(dp, np.int32).reshape(-1, 2)
+            else:
+                self.get_logger().warning(
+                    'drop_outside_roi 가 켜졌는데 detect_roi_poly 가 비었다 — 거르지 않는다')
         for u, v, name, conf in merged:
             ui, vi = int(round(u)), int(round(v))
             z = self._depth_at(dimg, ui, vi, scale)
@@ -522,15 +544,50 @@ class CrossingDetector(Node):
             h_rel = None
             if fm is not None:
                 h_rel = float(p @ fm['n'] + fm['d0'] - fm['hb'])   # 상부근 띠 중앙 기준 높이 (mm)
+                mode = str(g('local_refine_mode').value or 'v1')
+                r, r_why, mv_v2 = None, '', None
                 try:
-                    from rebar_vision.grid_refine import refine
-                    r = refine(fm, p, r_local=float(g('local_refine_radius_mm').value))
-                except Exception:
-                    r = None
+                    if mode == 'v2':
+                        from rebar_vision.grid_refine import refine_local
+                        r, extra = refine_local(
+                            np.asarray(dimg, np.float32), Kd, fm,
+                            ui * scale[0], vi * scale[1],
+                            max_move=float(g('local_refine_max_mm').value))
+                        if r is None:
+                            r_why = str(extra)
+                        else:
+                            # ⚠ v2 의 **진짜 이동량**은 자기 출발점(광선∩윗면)
+                            #   기준이다. 화소깊이 p 와의 거리로 재면 높이 보정이
+                            #   섞여 한도(25mm)를 넘은 것처럼 보인다 — 실제로
+                            #   37mm 로 찍혀 "가닥 건너뜀" 감시가 무의미해졌다.
+                            mv_v2 = float(extra)
+                    else:
+                        from rebar_vision.grid_refine import refine
+                        r = refine(fm, p,
+                                   r_local=float(g('local_refine_radius_mm').value))
+                        if r is None:
+                            r_why = 'v1 점 부족'
+                except Exception as e:
+                    # ⚠ 보정이 검출을 막으면 안 된다. 다만 **조용히 넘기지 않는다** —
+                    #   전에 여기서 사유를 안 남겨 왜 보정이 안 도는지 몰랐다.
+                    r, r_why = None, f'{type(e).__name__}: {e}'
                 mv = None if r is None else float(np.linalg.norm(r - p))
-                used = bool(refine_apply and r is not None
-                            and mv <= float(g('local_refine_max_mm').value))
+                if mv_v2 is not None:
+                    mv = mv_v2          # v2 는 출발점 기준 이동량을 쓴다
+                if mode == 'v2':
+                    # v2 는 refine_local 안에서 이미 max_move 로 걸렀고, 이동량은
+                    #   **출발점(광선∩윗면) 기준**이라 화소 깊이 p 와의 거리로
+                    #   다시 재면 안 된다 (높이까지 바뀌어 항상 커 보인다).
+                    used = bool(refine_apply and r is not None)
+                else:
+                    used = bool(refine_apply and r is not None
+                                and mv <= float(g('local_refine_max_mm').value))
                 grid_rows.append({'u': ui, 'v': vi, 'conf': round(float(conf), 3),
+                                  'mode': mode, 'why': r_why or None,
+                                  # 화소깊이 점과의 거리도 같이 남긴다 (높이
+                                  #   보정 포함 — 두 값의 차이가 곧 높이 보정량)
+                                  'move_from_px_mm': (None if r is None else
+                                                      round(float(np.linalg.norm(r - p)), 2)),
                                   'raw': [round(float(x), 2) for x in p],
                                   'ref': None if r is None else [round(float(x), 2) for x in r],
                                   'move_mm': None if mv is None else round(mv, 2), 'applied': used,
@@ -541,6 +598,10 @@ class CrossingDetector(Node):
                     continue                   # 하부근 — 결속 대상 아님
                 if used:
                     p = np.asarray(r, dtype=float)
+            if drop_roi is not None and cv2.pointPolygonTest(
+                    drop_roi, (float(ui), float(vi)), False) < 0:
+                n_out += 1
+                continue                       # 작업영역 밖 — 결속 대상 아님
             if self.R is not None:
                 p = self.R @ p + self.t
             d = RebarDetection()
@@ -569,6 +630,8 @@ class CrossingDetector(Node):
             self.grid_info_pub.publish(String(data=_json.dumps(info, ensure_ascii=False)))
             if drop_on:
                 self.get_logger().info(f"하부근 제외 {n_low}개 (상부근보다 {drop_lim:.0f}mm 넘게 낮음)")
+            if n_out:
+                self.get_logger().info(f"작업영역 밖 제외 {n_out}개 (detect_roi_poly)")
             mvs = [r['move_mm'] for r in grid_rows if r['move_mm'] is not None]
             self.get_logger().info(
                 f"국소 보정 {'적용' if refine_apply else '기록만'} — "

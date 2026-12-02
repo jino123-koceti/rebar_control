@@ -136,3 +136,108 @@ def refine(fm, cam_xyz, r_local=60.0, half_bar=14.0, min_pts=40):
     q = q0 + np.linalg.solve(np.array([n1, n2]), np.array([o1, o2]))
     h_raw = float(cam_xyz @ fm['n'] + fm['d0'])           # 검출점의 데크 위 높이 (그대로)
     return q[0] * fm['e1'] + q[1] * fm['e2'] + fm['n'] * (h_raw - fm['d0'])
+
+# ── 후보정 v2 — docs/design/REFINE_v2_20261202.md ────────────────────────
+#
+# v1(`refine`) 과의 차이, 그리고 **왜 바꾸는가**:
+#   · v1 은 `fm['Q']`(평면 맞춤용 ROI 안, 3칸 솎음)를 쓴다 → 화면 가장자리에
+#     점이 없어 자주 실패한다. 2026-12-02 scene_160901 에서 **12점 중 4점**만
+#     성공했고, 실결속 로그에도 `국소 보정 기록만 — 1/16점` 이 반복됐다.
+#     v2 는 검출 화소 주변 창을 **원해상도로 다시 읽는다** (12/12 성공).
+#   · v1 은 **화소 깊이**에서 출발한다. 트러스 위 화소 깊이는 ±17mm 튄다 —
+#     거기서 출발하면 v2 알고리즘을 써도 X 9.1mm·최대 40mm 로 나빠진다.
+#     v2 는 **광선 ∩ (데크 평면 + 국소 윗면 높이)** 에서 출발한다.
+#   · v1 은 철근 방향을 전역 `angp` 로 고정한다. v2 는 철근마다 국소 PCA 로
+#     다시 맞춰(전역에서 12° 넘게 벗어나면 전역 유지) 비스듬한 가로근을 따라간다.
+#
+# ⚠⚠ **v2 는 캘리 모델의 입력 좌표 자체를 바꾼다.** 화소 깊이로 맞춘 기존
+#   `stage_camera.yaml` 의 A·b 에 v2 좌표를 그대로 넣으면 안 된다. 켤 때는
+#   반드시 v2 좌표로 A·b 를 다시 맞춘다 (문서 4-2).
+# ⚠ 허용 이동 25mm 는 트러스 가닥 간격(30~40mm)보다 작지만 여유가 크지 않다.
+#   옆 가닥으로 건너뛰는 사례가 있는지 `move_mm` 로 지켜볼 것.
+
+
+def refine_v2(fm, cam_xyz, r_local=55.0, half_bar=11.0, iters=4, max_move=25.0,
+              min_pts=25, max_dev_deg=12.0):
+    """`refine` 과 같은 입·출력. 두 철근 방향을 국소 PCA 로 다시 맞춘다."""
+    q0 = np.array([float(cam_xyz @ fm['e1']), float(cam_xyz @ fm['e2'])])
+    L = fm['Q'][np.linalg.norm(fm['Q'] - q0, axis=1) < r_local] - q0
+    if len(L) < min_pts:
+        return None
+    lines = []
+    for base in (fm['angp'], fm['angp'] + 90.0):
+        t = math.radians(base)
+        dvec = np.array([math.cos(t), math.sin(t)])
+        off = np.zeros(2)
+        for it in range(iters):
+            nv = np.array([-dvec[1], dvec[0]])
+            sel = np.abs((L - off) @ nv) < half_bar + (6.0 if it == 0 else 0.0)
+            if sel.sum() < 8:
+                return None
+            S = L[sel]
+            c = S.mean(0)
+            _, V = np.linalg.eigh(np.cov((S - c).T))
+            dn = V[:, 1]
+            if dn @ dvec < 0:
+                dn = -dn
+            # 전역 방향에서 너무 벗어나면 **국소 적합을 버린다** — 가닥 하나를
+            #   따라가다 엉뚱한 선으로 끌려가는 것을 막는다.
+            if math.degrees(math.acos(min(1.0, abs(float(dn @ dvec))))) < max_dev_deg:
+                dvec = dn
+            off = c - (c @ dvec) * dvec
+        lines.append((dvec, off))
+    (d1, o1), (d2, o2) = lines
+    A = np.array([d1, -d2]).T
+    if abs(np.linalg.det(A)) < 0.2:     # 두 선이 거의 평행 — 교점이 안 정해진다
+        return None
+    s, _ = np.linalg.solve(A, o2 - o1)
+    q = o1 + s * d1
+    if np.linalg.norm(q) > max_move:
+        return None
+    return cam_xyz + q[0] * fm['e1'] + q[1] * fm['e2']
+
+
+def local_band_points(depth, K, fm, u, v, win_px=80):
+    """검출 화소 주변 창에서 **원해상도로** 상부근 점을 다시 고른다.
+
+    ⚠ `fm['Q']` 를 쓰지 않는다 — Q 는 평면 맞춤용 ROI 안이고 3칸 솎음이라
+      가장자리에서 점이 없다 (성공 18/30, 정확도도 Y 5.7 로 나쁘다).
+      ROI 는 **평면 맞춤 전용**이고 후보정은 ROI 와 무관하게 본다.
+    반환: (Q[N,2] 평면 좌표, h[N] 데크 위 높이)
+    """
+    fx, fy, cx, cy = K
+    H, W = depth.shape
+    u0, u1 = max(0, int(u) - win_px), min(W, int(u) + win_px + 1)
+    v0, v1 = max(0, int(v) - win_px), min(H, int(v) + win_px + 1)
+    d = np.asarray(depth[v0:v1, u0:u1], np.float32)
+    vv, uu = np.nonzero((d > 200) & (d < 1100))
+    z = d[vv, uu]
+    uu = uu + u0
+    vv = vv + v0
+    P = np.stack([(uu - cx) * z / fx, (vv - cy) * z / fy, z], 1)
+    h = P @ fm['n'] + fm['d0']
+    b = fm.get('band', (135.0, 190.0))
+    s = (h > b[0]) & (h < b[1])
+    return np.stack([P[s] @ fm['e1'], P[s] @ fm['e2']], 1), h[s]
+
+
+def refine_local(depth, K, fm, u, v, **kw):
+    """화소 (u,v) → 광선 ∩ 상부근 윗면에서 출발 → 주변 원해상도 점으로 v2.
+
+    ⚠ v1 과 달리 **높이도 윗면으로 바꾼다** (화소 깊이를 안 쓴다).
+    반환 (cam_xyz, 이동 mm) 또는 (None, 사유).
+    """
+    fx, fy, cx, cy = K
+    n, d0 = fm['n'], fm['d0']
+    Q, h = local_band_points(depth, K, fm, u, v)
+    if len(Q) < 60:
+        return None, f'점 부족 {len(Q)}'
+    top = float(np.percentile(h, 80))
+    ray = np.array([(u - cx) / fx, (v - cy) / fy, 1.0])
+    c0 = (top - d0) / float(n @ ray) * ray
+    fm2 = dict(fm, Q=Q)
+    r = refine_v2(fm2, c0, min_pts=60, half_bar=kw.get('half_bar', 11.0),
+                  max_move=kw.get('max_move', 25.0))
+    if r is None:
+        return None, '선 못 찾음/이동 과다'
+    return r, float(np.linalg.norm(r - c0))
