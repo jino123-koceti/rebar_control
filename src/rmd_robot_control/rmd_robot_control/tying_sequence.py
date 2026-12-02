@@ -156,6 +156,17 @@ class TyingSequence(Node):
         #   ⚠ 캘리 b[2] 를 다시 맞출 때마다 이 값의 전제가 바뀐다. b[2] 를
         #     "정답 Z" 로 맞추는 한 여기는 0 이어야 한다.
         self.declare_parameter('z_tool_offset_mm', 0.0)
+        # ── [2026-12-02] 실측 건각으로 XY 재보정 ────────────────────────────
+        # 플래너는 **명령 건각**으로 스테이지 XY 를 낸다 (tying_planner 의
+        #   kin.stage_for_gun). 그런데 yaw 는 `yaw_fine_tol_deg`(0.3°) 안에
+        #   들면 "도착" 이라 **실제로 멈춘 각도는 다르다** (오늘 실측
+        #   0.06~0.33°). 헤드는 건각의 k_yaw(8.36)배로 돌고 공구 끝은 yaw 축에서
+        #   약 76mm 떨어져 있어, 건각 0.33° 가 **공구 끝 3.7mm** 가 된다.
+        #   미세조정이 끝난 뒤 실측 `gun_deg` 로 XY 를 한 번 더 낸다.
+        # ⚠ 보정량이 `gun_fix_max_mm` 를 넘으면 **쓰지 않고 알린다** — 건각을
+        #   잘못 읽었거나 기구학이 안 맞는 상황에서 엉뚱한 데로 보내면 안 된다.
+        self.declare_parameter('gun_fix_xy', True)
+        self.declare_parameter('gun_fix_max_mm', 10.0)
         # ── 결속건 ─────────────────────────────────────────────────────────
         # **기본이 꺼짐**이다. 켜는 것은 명시적 결정이어야 한다 — 되돌릴 수 없고
         # 작업영역 안에 사람이 있을 수 있다. 꺼져 있으면 단계는 지나가되
@@ -729,13 +740,51 @@ class TyingSequence(Node):
         """
         g = self._gun()
         if g is not None and abs(g - self.want_gun) <= self.yaw_tol and not self._yaw_turning():
-            return self._enter(Step.MOVE_XY, f'건각 {g:+.2f}° 도착 → 결속 지점으로')
+            fix = self._regoal_for_gun(g)
+            return self._enter(Step.MOVE_XY,
+                               f'건각 {g:+.2f}° 도착 → 결속 지점으로{fix}')
         if self._stage_busy() or self._yaw_turning():
             return
         if time.time() - self._sent > 1.5:
             self._sent = time.time()
             self.yaw_deg_pub.publish(Float32(data=float(self.want_gun)))
             self.detail = f'건각 → {self.want_gun:+.2f}° 미세 조정 중 (지금 {g})'
+
+    def _regoal_for_gun(self, g_act):
+        """실측 건각 `g_act` 에서 **같은 공구 끝**을 유지할 XY 로 목표를 고친다.
+
+        돌려주는 것은 로그에 붙일 짧은 문자열 (안 고쳤으면 '').
+        """
+        if not bool(self.get_parameter('gun_fix_xy').value):
+            return ''
+        if self.goal is None or self.want_gun is None:
+            return ''
+        d = g_act - self.want_gun
+        if abs(d) < 1e-3:
+            return ''
+        try:
+            from .tool_kinematics import ToolKinematics
+            kin = ToolKinematics.load()
+            X2, Y2 = kin.stage_for_gun(self.goal[0], self.goal[1],
+                                       float(self.want_gun), float(g_act))
+        except Exception as e:
+            self.get_logger().warning(
+                f'[gun_fix] 기구학을 못 썼다 — 목표 그대로 ({type(e).__name__}: {e})')
+            return ''
+        mv = math.hypot(X2 - self.goal[0], Y2 - self.goal[1])
+        lim = float(self.get_parameter('gun_fix_max_mm').value)
+        if mv > lim:
+            # ⚠ 조용히 자르거나 쓰지 않는다 — 건각 오독·기구학 불일치의 신호다.
+            self.get_logger().warning(
+                f'[gun_fix] 보정 {mv:.1f}mm 가 상한 {lim:.0f}mm 초과 '
+                f'(건각 {d:+.2f}°) — 쓰지 않는다. 기구학·건각을 확인하라')
+            return f' · 건각보정 {mv:.1f}mm 한도초과 무시'
+        self.goal = (float(X2), float(Y2))
+        self._xy_sent = False          # 새 목표를 반드시 한 번 보낸다
+        self.get_logger().info(
+            f'[gun_fix] 실측 건각 {g_act:+.2f}° (명령 {self.want_gun:+.2f}°, '
+            f'{d:+.2f}°) → XY {mv:.1f}mm 보정')
+        return f' · 건각보정 {mv:.1f}mm'
 
     def _yaw_turning(self):
         return bool((self.stage or {}).get('yaw_moving'))

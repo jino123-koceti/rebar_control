@@ -929,6 +929,18 @@ def generate_launch_description():
         respawn=True, respawn_delay=5.0,
     )
 
+    # ── 미션 기록기 ─────────────────────────────────────────────────────
+    # 2026-12-02 에 'ㅁ' 한 바퀴(결속 13점)를 돌고 디스크에 남은 게 없었다.
+    #   detect_debug.png 는 덮어써서 마지막 것만 남고, 좌표·결과는 토픽으로
+    #   흘러가 사라진다. 특히 그날 캘리 b 를 다섯 번 바꿨는데, 설정이 안 남으면
+    #   "어느 캘리의 결과였나" 를 나중에 못 가린다.
+    # respawn 이 안전한 이유: **구독만 한다. 아무것도 발행하지 않는다.**
+    recorder = Node(
+        package='rmd_robot_control', executable='mission_recorder',
+        name='mission_recorder', output='screen',
+        respawn=True, respawn_delay=5.0,
+    )
+
     # ── 웹 UI ───────────────────────────────────────────────────────────
     # 왜 HTTP 중계인가: ROS 2 기본 탐색은 **멀티캐스트**다. 공유기·AP 를 거치면
     # 막히거나 흘리지 않는 경우가 흔해 "같은 네트워크인데 토픽이 안 보인다" 가
@@ -950,5 +962,5 @@ def generate_launch_description():
         motor, lateral, remote_bridge, remote_teleop, ezi_io, safety, mode_arbiter,
         homing, z_watch, stage, tying, planner, camera, cam_watch, cam_watch_side,
         deck_edge, pololu,
-        drive, navigator, detector, ui,
+        drive, navigator, detector, recorder, ui,
     ])

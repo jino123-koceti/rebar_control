@@ -81,3 +81,7 @@ data/marvelmind_frame.yaml
 #   아이작심 세션이 원격으로 직접 가져간다 — 저장소에 넣지 않는다.
 #   짝 수치 자체는 커밋 메시지와 stage_camera.yaml 주석에 남긴다.
 data/calibration/recal_*/
+
+# 미션 기록 (코너별 color/depth PNG 가 장면당 ~5MB, 저널 텍스트 수 MB).
+#   캘리 장면과 같은 이유로 저장소에 넣지 않는다 — 필요하면 원격으로 가져간다.
+data/missions/

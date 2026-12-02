@@ -55,6 +55,8 @@ setup(
             # L4 — 웨이포인트 미션을 순서대로 실행한다. 시연은 자율이 아니라
             # 미리 정한 순서로 간다 ('tie' / 'drive <mm>' / 'lateral <회전>').
             'navigator = rmd_robot_control.navigator:main',
+            # L6 — 미션 한 판을 분석 가능한 형태로 남긴다 (구독만 한다)
+            'mission_recorder = rmd_robot_control.mission_recorder:main',
             # UI — 노트북 브라우저에서 호밍·미션·정지. 공유기를 거치면
             # DDS 멀티캐스트 탐색이 막히는 일이 흔해서 HTTP(유니캐스트)로
             # 중계한다. 노트북에 ROS 2 를 깔 필요도 없다.
