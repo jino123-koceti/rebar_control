@@ -550,11 +550,17 @@ class TyingPlanner(Node):
         self._det_n = 1
         # ⚠ 이전 자리에서 모은 roll 표본은 버린다 — 자리가 바뀌면 다른 값이다.
         self._rolls.clear()
-        need = max(1, int(self.get_parameter('roll_samples').value))
-        self.detail = f'검출 요청 (roll 표본 {need}회)'
+        # ⚠ 재트리거는 roll 보정이 **켜져 있을 때만** 돈다 (_do_detect 참고).
+        #   꺼져 있는데 "5회 반복" 이라고 찍으면 로그가 거짓말을 한다 —
+        #   2026-12-02 에 grid_info 가 코너당 1건인 것을 보고 기록기 버그로
+        #   오진했다. 실제 도는 횟수를 적는다.
+        need = (max(1, int(self.get_parameter('roll_samples').value))
+                if bool(self.get_parameter('roll_fix_on').value) else 1)
+        self.detail = f'검출 요청 ({need}회)'
         self.get_logger().info(
-            f'[detect] 검출 자세 확보 — 교차점 검출 요청 '
-            f'(평면 roll 중앙값용으로 {need}회 반복)')
+            '[detect] 검출 자세 확보 — 교차점 검출 요청'
+            + (f' (평면 roll 중앙값용으로 {need}회 반복)' if need > 1
+               else ' (roll 보정 꺼짐 — 1회)'))
         self.detect_pub.publish(Empty())
         self._publish()
 
