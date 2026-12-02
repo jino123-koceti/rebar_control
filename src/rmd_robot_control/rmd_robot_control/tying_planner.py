@@ -159,6 +159,12 @@ class TyingPlanner(Node):
         self.declare_parameter('diag_mode', True)  # [2026-11-18 RB441T 기본값] 장비 예행연습 검증
         self.declare_parameter('diag_max_dev_deg', 1.4)
         self.declare_parameter('grid_info_max_age_sec', 20.0)
+        # ---- 평면 roll → Y 보정 (2026-12-02). 상세는 `_roll_fix_y` 주석 ----
+        #   ⚠ stage_camera.yaml 의 b 와 한 쌍이다. 끄면 b 도 되돌릴 것.
+        self.declare_parameter('roll_fix_on', True)
+        self.declare_parameter('roll_coef_mm_per_deg', -10.73)
+        self.declare_parameter('roll_ref_deg', 1.578)
+        self.declare_parameter('roll_fix_max_mm', 25.0)
         self.declare_parameter('tool', '')               # '' = tool_kinematics.yaml 의 active
         self.detect_x = float(self.get_parameter('detect_x_mm').value)
         self.detect_y = float(self.get_parameter('detect_y_mm').value)
@@ -187,6 +193,7 @@ class TyingPlanner(Node):
         self.safety = None
         self.create_subscription(RebarGrid, '/rebar/crossings', self._on_grid, 10)
         self.grid_info, self.grid_info_t = None, 0.0
+        self._roll_said = False      # roll 보정 로그는 한 번만
         self.create_subscription(String, '/rebar/grid_info', self._on_grid_info, 10)
         self.create_subscription(String, '/tying/status', self._on_seq, 10)
         self.create_subscription(SafetyState, '/safety/state', self._on_safety, 1)
@@ -233,9 +240,65 @@ class TyingPlanner(Node):
             self.get_logger().error(f"모델 읽기 실패 ({path}): {e}")
             return None
 
+    def _roll_fix_y(self):
+        """평면 roll 에 따른 **Y 보정량(mm)**. 쓸 수 없으면 (0.0, 사유).
+
+        ⚠⚠ **이 보정은 stage_camera.yaml 의 b 와 한 쌍이다.** 끄려면 b 도 함께
+          2026-12-02 2차 값으로 되돌려야 한다 (yaml 머리 주석 참고).
+
+        왜 필요한가 — 장비가 자리를 옮기면 차체와 철근 평면 사이 각이 미세하게
+        달라진다. 카메라는 차체에 붙어 있으니 카메라↔스테이지 관계는 그대로지만,
+        **평면이 카메라에 대해 돌아간 만큼** 같은 교차점이 다른 자리로 읽힌다.
+        2026-12-02 실측: 자리 세 곳에서 roll 이 2.283 → 1.592 → 1.076° 로
+        단조로 돌았고 ΔY 평균이 −1.2 → +5.7 → +10.0mm 로 따라갔다.
+        적합 계수 −10.73mm/° 는 기하 예측(깊이 500mm 에서 500·π/180 = 8.7mm/°)과
+        맞는다. Y RMS 6.10 → 3.04, LOO 7.28 → 3.87.
+
+        X·Z 에는 **넣지 않는다.** X 가 민감한 성분(pitch)은 같은 구간에서
+        0.15° 밖에 안 움직였고 LOO 도 7.41 → 7.21 로 사실상 그대로, Z 는 오히려
+        나빠졌다. 세 축에 다 거는 것은 잡음을 적합하는 것이다.
+
+        ⚠ roll 표본이 **자리당 하나씩 3개뿐**이다. 근거는 통계가 아니라 계수가
+          기하와 맞는다는 것. 자리를 더 받으면 재확인할 것.
+        """
+        if not bool(self.get_parameter('roll_fix_on').value):
+            return 0.0, '꺼짐'
+        gi = self.grid_info
+        age = time.time() - self.grid_info_t
+        if not gi or not gi.get('ok') or 'normal_cam' not in gi:
+            return 0.0, 'grid_info 에 normal_cam 없음'
+        if age > float(self.get_parameter('grid_info_max_age_sec').value):
+            return 0.0, f'grid_info 묵음 ({age:.0f}s)'
+        n = np.asarray(gi['normal_cam'], float)
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-6:
+            return 0.0, 'normal_cam 이 영벡터'
+        n = n / nn
+        roll = math.degrees(math.atan2(n[0], -n[2]))
+        ref = float(self.get_parameter('roll_ref_deg').value)
+        lim = float(self.get_parameter('roll_fix_max_mm').value)
+        fix = float(self.get_parameter('roll_coef_mm_per_deg').value) * (roll - ref)
+        if abs(fix) > lim:
+            # ⚠ 평면 적합이 튀면(배근이 적게 잡힌 프레임 등) 보정이 폭주한다.
+            #   잘라내고 **반드시 알린다** — 조용히 자르면 왜 안 맞는지 못 찾는다.
+            self.get_logger().warning(
+                f'[roll] 보정 {fix:+.1f}mm 가 상한 {lim:.0f}mm 를 넘었다 '
+                f'(roll {roll:.2f}° vs 기준 {ref:.2f}°) — 잘라서 쓴다. '
+                f'평면 적합이 튀지 않았나 확인할 것')
+            fix = math.copysign(lim, fix)
+        return fix, f'roll {roll:.2f}° (기준 {ref:.2f}°) → Y {fix:+.1f}mm'
+
     def _to_stage(self, pose, cam):
         A, b = self.model[pose]
-        return A @ np.asarray(cam, float) + b
+        s = A @ np.asarray(cam, float) + b
+        fix, why = self._roll_fix_y()
+        if fix:
+            s = s.copy()
+            s[1] += fix
+        if why and why != '꺼짐' and not self._roll_said:
+            self._roll_said = True
+            self.get_logger().info(f'[roll] Y 보정 — {why}')
+        return s
 
     # ---- 입력 --------------------------------------------------------------
     def _on_grid(self, msg):

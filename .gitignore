@@ -76,3 +76,8 @@ data/work_area.yaml
 # Marvelmind 맵→작업 변환 — **맵 freeze·삼각대 배치·호밍 원점마다 다르다.**
 #   현장에서 다시 맞추는 값이라 저장소에 넣지 않는다 (파일 머리말 참고).
 data/marvelmind_frame.yaml
+
+# 캘리 짝 수집 장면 덤프 (color/depth PNG 가 장면당 ~3MB).
+#   아이작심 세션이 원격으로 직접 가져간다 — 저장소에 넣지 않는다.
+#   짝 수치 자체는 커밋 메시지와 stage_camera.yaml 주석에 남긴다.
+data/calibration/recal_*/
