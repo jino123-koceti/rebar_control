@@ -60,6 +60,7 @@
 회전 안전창 검사(지나가는 자세들의 교집합)가 거기에 들어 있다.
 """
 
+import collections
 import json
 import math
 import os
@@ -162,9 +163,27 @@ class TyingPlanner(Node):
         # ---- 평면 roll → Y 보정 (2026-12-02). 상세는 `_roll_fix_y` 주석 ----
         #   ⚠ stage_camera.yaml 의 b 와 한 쌍이다. 끄면 b 도 되돌릴 것.
         self.declare_parameter('roll_fix_on', True)
-        self.declare_parameter('roll_coef_mm_per_deg', -10.73)
-        self.declare_parameter('roll_ref_deg', 1.578)
+        # [2026-12-02 4차] **-10.73 → -8.60, 기준 1.578 → 1.139.**
+        #   앞 값은 A 모드 롤(프레임 레일 기준, 1회 측정, 시드 잡음 sigma
+        #   0.19~0.27도)로 맞춘 것이고, 장면 하나가 0.45도 어긋난 이상치였다.
+        #   D 모드(다각형 ROI + 인라이어 SVD + 띠 자동, sigma 0.013도) 롤로
+        #   다시 맞추니 -8.60 이 나왔고 **기하 예측 -8.7 mm/도** 와 일치한다.
+        #   ⚠⚠ crossing_detector 의 refine_roi_poly/refine_roi_gun/
+        #     refine_plane_svd/refine_band_auto 가 켜져 있어야 맞는 값이다.
+        #     끄면 stage_camera.yaml 의 b 와 함께 3차 값으로 되돌릴 것.
+        self.declare_parameter('roll_coef_mm_per_deg', -8.60)
+        self.declare_parameter('roll_ref_deg', 1.139)
         self.declare_parameter('roll_fix_max_mm', 25.0)
+        # ⚠⚠ **평면 roll 은 한 프레임으로 믿으면 안 된다.** 2026-12-02 실측:
+        #   장비·갠트리를 고정한 채 검출을 6번 걸었더니 roll 이 0.576~1.125°
+        #   (σ 0.188°) 로 흔들렸다 — Y 보정으로 **2.0mm 요동**이다. 보정하려는
+        #   효과(자리당 5~11mm)의 1/3 이라 그대로 두면 보정이 잡음을 들여온다.
+        #   같은 자리에서 N 번 검출해 **중앙값**을 쓴다 (σ ≈ 1.253·0.188/√N).
+        #   N=5 면 0.105° = 1.1mm. 검출 한 번이 ~2.5초라 계획마다 ~10초 든다.
+        self.declare_parameter('roll_samples', 5)
+        # 선이 적게 잡힌 프레임은 평면 적합을 믿을 수 없다. 실측 정상 범위는
+        #   67~170 개였고, 20 개짜리 장면도 겪었다.
+        self.declare_parameter('roll_min_lines', 40)
         self.declare_parameter('tool', '')               # '' = tool_kinematics.yaml 의 active
         self.detect_x = float(self.get_parameter('detect_x_mm').value)
         self.detect_y = float(self.get_parameter('detect_y_mm').value)
@@ -194,6 +213,8 @@ class TyingPlanner(Node):
         self.create_subscription(RebarGrid, '/rebar/crossings', self._on_grid, 10)
         self.grid_info, self.grid_info_t = None, 0.0
         self._roll_said = False      # roll 보정 로그는 한 번만
+        self._rolls = collections.deque(maxlen=21)   # (시각, roll°, n_lines)
+        self._det_n = 0              # 이번 검출 단계에서 건 트리거 수
         self.create_subscription(String, '/rebar/grid_info', self._on_grid_info, 10)
         self.create_subscription(String, '/tying/status', self._on_seq, 10)
         self.create_subscription(SafetyState, '/safety/state', self._on_safety, 1)
@@ -263,18 +284,23 @@ class TyingPlanner(Node):
         """
         if not bool(self.get_parameter('roll_fix_on').value):
             return 0.0, '꺼짐'
-        gi = self.grid_info
-        age = time.time() - self.grid_info_t
-        if not gi or not gi.get('ok') or 'normal_cam' not in gi:
-            return 0.0, 'grid_info 에 normal_cam 없음'
-        if age > float(self.get_parameter('grid_info_max_age_sec').value):
-            return 0.0, f'grid_info 묵음 ({age:.0f}s)'
-        n = np.asarray(gi['normal_cam'], float)
-        nn = float(np.linalg.norm(n))
-        if nn < 1e-6:
-            return 0.0, 'normal_cam 이 영벡터'
-        n = n / nn
-        roll = math.degrees(math.atan2(n[0], -n[2]))
+        max_age = float(self.get_parameter('grid_info_max_age_sec').value)
+        need = max(1, int(self.get_parameter('roll_samples').value))
+        minln = int(self.get_parameter('roll_min_lines').value)
+        now = time.time()
+        fresh = [(t, r, L) for t, r, L in self._rolls if now - t <= max_age]
+        good = [r for _, r, L in fresh if L >= minln]
+        thin = len(fresh) - len(good)
+        if not good:
+            return 0.0, (f'쓸 roll 표본이 없다 (신선 {len(fresh)}개, '
+                         f'그중 선 {minln}개 미만 {thin}개)')
+        use = good[-need:]
+        roll = float(np.median(use))
+        if len(use) < need:
+            # ⚠ 조용히 적은 표본으로 가지 않는다 — 한 프레임이면 2.0mm 요동이다.
+            self.get_logger().warning(
+                f'[roll] 표본이 {len(use)}/{need} 개뿐이다 — 보정이 '
+                f'{2.0 * (need / max(1, len(use))) ** 0.5:.1f}mm 수준으로 흔들릴 수 있다')
         ref = float(self.get_parameter('roll_ref_deg').value)
         lim = float(self.get_parameter('roll_fix_max_mm').value)
         fix = float(self.get_parameter('roll_coef_mm_per_deg').value) * (roll - ref)
@@ -286,7 +312,8 @@ class TyingPlanner(Node):
                 f'(roll {roll:.2f}° vs 기준 {ref:.2f}°) — 잘라서 쓴다. '
                 f'평면 적합이 튀지 않았나 확인할 것')
             fix = math.copysign(lim, fix)
-        return fix, f'roll {roll:.2f}° (기준 {ref:.2f}°) → Y {fix:+.1f}mm'
+        return fix, (f'roll 중앙값 {roll:.2f}° (표본 {len(use)}개, '
+                     f'기준 {ref:.2f}°) → Y {fix:+.1f}mm')
 
     def _to_stage(self, pose, cam):
         A, b = self.model[pose]
@@ -391,7 +418,18 @@ class TyingPlanner(Node):
         try:
             self.grid_info, self.grid_info_t = json.loads(msg.data), time.time()
         except ValueError:
-            pass
+            return
+        gi = self.grid_info
+        if not gi or not gi.get('ok') or 'normal_cam' not in gi:
+            return
+        n = np.asarray(gi['normal_cam'], float)
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-6:
+            return
+        n = n / nn
+        self._rolls.append((self.grid_info_t,
+                            math.degrees(math.atan2(n[0], -n[2])),
+                            int(gi.get('n_lines') or 0)))
 
     def _bar_angle_stage(self):
         """최근 `/rebar/grid_info` 의 배근 방향 → 스테이지 X 기준 각 (−45~45°). 없거나 묵었으면 None."""
@@ -505,8 +543,14 @@ class TyingPlanner(Node):
             return self._fail(
                 f"검출 자세로 못 갔다 ({r}) — {(self.seq or {}).get('detail', '')}")
         self.phase, self.t_phase = 'detect', time.time()
-        self.detail = '검출 요청'
-        self.get_logger().info('[detect] 검출 자세 확보 — 교차점 검출 요청')
+        self._det_n = 1
+        # ⚠ 이전 자리에서 모은 roll 표본은 버린다 — 자리가 바뀌면 다른 값이다.
+        self._rolls.clear()
+        need = max(1, int(self.get_parameter('roll_samples').value))
+        self.detail = f'검출 요청 (roll 표본 {need}회)'
+        self.get_logger().info(
+            f'[detect] 검출 자세 확보 — 교차점 검출 요청 '
+            f'(평면 roll 중앙값용으로 {need}회 반복)')
         self.detect_pub.publish(Empty())
         self._publish()
 
@@ -554,6 +598,17 @@ class TyingPlanner(Node):
                     f'{self.wait_sec:.0f}s 안에 /rebar/crossings 가 오지 않았다 — '
                     f'crossing_detector 와 카메라를 확인하라')
             return
+        # ⚠⚠ **평면 roll 표본을 채울 때까지 검출을 더 건다.** 한 프레임의 roll
+        #   은 σ 0.188° (= Y 2.0mm) 로 흔들린다 — 2026-12-02 에 장비를 세워 둔
+        #   채 6회 측정해 확인했다. 계획은 **마지막** 검출로 세우고, roll 만
+        #   표본 전체의 중앙값을 쓴다. 검출 한 번이 ~2.5초다.
+        need = max(1, int(self.get_parameter('roll_samples').value))
+        if bool(self.get_parameter('roll_fix_on').value) and self._det_n < need:
+            self._det_n += 1
+            self.t_phase = time.time()
+            self.detail = f'검출 {self._det_n}/{need} (roll 표본)'
+            self.detect_pub.publish(Empty())
+            return self._publish()
         if not self.grid.valid:
             return self._fail(f'유효 검출 없음 — {self.grid.error_message}')
         if 'frame=camera' not in self.grid.error_message:

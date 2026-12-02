@@ -23,7 +23,8 @@ import math
 import numpy as np
 
 
-def frame_model(depth, K, band=(135.0, 190.0), stride=3, roi_u=(260, 1020), iters=120, seed=0):
+def frame_model(depth, K, band=(135.0, 190.0), stride=3, roi_u=(260, 1020), iters=120, seed=0,
+                roi_mask=None, refine_plane=False, auto_band=False):
     """프레임 공통 모델. 실패하면 (None, 사유).
 
     depth: 깊이 영상 (mm, 0 = 없음). K: (fx, fy, cx, cy) — **깊이 영상 화소 기준**.
@@ -35,6 +36,8 @@ def frame_model(depth, K, band=(135.0, 190.0), stride=3, roi_u=(260, 1020), iter
     v, u = np.nonzero((d > 200) & (d < 1100))
     u, v = u * stride, v * stride
     keep = (u > roi_u[0]) & (u < roi_u[1])
+    if roi_mask is not None:                        # 다각형 ROI (깊이 화소 크기 bool 배열)
+        keep &= roi_mask[v, u].astype(bool)
     u, v = u[keep], v[keep]
     if len(u) < 2000:
         return None, f'깊이 점 부족 ({len(u)})'
@@ -57,7 +60,29 @@ def frame_model(depth, K, band=(135.0, 190.0), stride=3, roi_u=(260, 1020), iter
     if best is None:
         return None, '데크 평면 못 찾음'
     _, n, d0 = best
+    if refine_plane:
+        # RANSAC 은 시드마다 다른 3점으로 평면을 잡아 **롤이 ±0.2° 흔들린다**
+        #   (2026-12-02 실측, 시드 10개). 인라이어 전체로 SVD 를 다시 돌리면
+        #   ±0.03° 로 준다 — Y 보정으로 2mm 요동이 0.3mm 가 된다.
+        inl = far[np.abs(far @ n + d0) < 8.0]
+        c0 = inl.mean(0)
+        n2 = np.linalg.svd(inl - c0, full_matrices=False)[2][2]
+        n = -n2 if n2[2] > 0 else n2
+        d0 = -float(n @ c0)
     h = P @ n + d0
+    if auto_band:
+        # ⚠⚠ **상부근 높이는 현장마다 다르다.** 띠를 고정값(135~190)으로 두면
+        #   틀린 것을 잡는다 — 2026-12-02 데크 트러스 테스트베드에서는 상부근이
+        #   데크 위 **128mm** 인데 띠가 135~190 이라 **프레임 레일(154mm)** 을
+        #   잡고 있었다. 그러면 hb·배근각·Q 가 전부 레일에서 나오고,
+        #   drop_lower_layer 의 층 판정이 26mm 어긋난 기준으로 돈다.
+        #   데크 위 60mm 이상에서 가장 높은 뚜렷한 봉우리를 상부근 윗면으로 본다.
+        hh = h[(h > 60) & (h < 260)]
+        hist, e = np.histogram(hh, bins=np.arange(60, 262, 2))
+        pk = np.nonzero(hist > 0.25 * hist.max())[0]
+        if len(pk):
+            top = 0.5 * (e[pk.max()] + e[pk.max() + 1])
+            band = (top - 25.0, top + 8.0)
     U = P[(h > band[0]) & (h < band[1])]
     if len(U) < 500:
         return None, f'상부근 점 부족 ({len(U)}) — 띠 {band} 확인'
@@ -80,7 +105,8 @@ def frame_model(depth, K, band=(135.0, 190.0), stride=3, roi_u=(260, 1020), iter
     t = math.radians(angp)
     dir1 = math.cos(t) * e1 + math.sin(t) * e2           # 배근 방향 1 (카메라 좌표 단위벡터)
     return dict(n=n, d0=d0, e1=e1, e2=e2, Q=Q, angp=angp, hb=hb, dir1=dir1,
-                n_lines=int(sel.sum()), spread=float(np.std(dd[sel]))), None
+                n_lines=int(sel.sum()), spread=float(np.std(dd[sel])),
+                band=(float(band[0]), float(band[1]))), None
 
 
 def refine(fm, cam_xyz, r_local=60.0, half_bar=14.0, min_pts=40):

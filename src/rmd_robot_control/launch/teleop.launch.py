@@ -595,7 +595,25 @@ def generate_launch_description():
             #   사라진다.
             #   ⚠ 미션 시작 때마다 다시 읽는다 — `ros2 param set` 으로 바로 먹고
             #     서비스 재시작이 필요 없다 (`_start()` 에서 다시 읽는다).
-            'min_confidence': 0.6,
+            # [2026-12-02] **0.6 → 0.45.** 위 0.6 의 전제가 세 가지 다 바뀌었다.
+            #   ① **모델이 바뀌었다** — 0.6 은 new_weights_260930.pt 기준이고
+            #      11-30 에 cross_aug_synth_v2_261111.pth 로 갈았다. 새 모델은
+            #      전반적으로 낮게 낸다 (실측 한 장면 13개가 0.49~0.75 에 몰림).
+            #      신뢰도는 모델마다 척도가 다르므로 임계는 **같이 옮겨야 했다.**
+            #   ② **충돌감지가 실제로 무장한다** — Z 30mm/s 에서 기준선이
+            #      0.45~0.54초에 잡힌다 (60mm/s 에서는 무장 전에 닿았다).
+            #      0.6 이 막으려던 "오검출 점을 눌러 생기는 충돌" 의 2차 방어가
+            #      이제 실제로 동작한다.
+            #   ③ **실측 확인** — 2026-12-02 한 장면 13개를 사용자가 눈으로
+            #      확인해 **전부 진짜 교차점**이었다. 0.6 이 버린 8개 중 도달
+            #      가능한 3개(0.55·0.54·0.49)가 진짜였고, 그래서 결속 가능이
+            #      2개에서 5개로 늘었다. 회색(영역 밖)은 올바르게 걸러졌다.
+            #   ⚠ 가짜 교차점 방어는 신뢰도보다 **PCA 모양 판정**(cross_pca_on)
+            #     이 직접적이다 — 상부×하부 교차를 모양으로 가른다. 아직 꺼져
+            #     있고, 켜려면 아이작심 검증(가짜 분포)이 먼저다.
+            #   ⚠ 표본이 **한 장면**이다. 오검출을 누르는 사고가 다시 보이면
+            #     되돌리고 PCA 를 먼저 켜라.
+            'min_confidence': 0.45,
         }],
         respawn=True, respawn_delay=2.0,
     )
@@ -866,7 +884,31 @@ def generate_launch_description():
     detector = Node(
         package='rebar_vision', executable='crossing_detector',
         name='crossing_detector', output='screen',
-        parameters=[{'rate': 0.0}],
+        parameters=[{
+            'rate': 0.0,
+            # ── [2026-12-02] 평면 적합 D안. docs/ROI_frame_model_20261202.md ──
+            # ⚠⚠ **네 값은 한 묶음이다.** 하나만 켜면 더 나빠진다 (실측):
+            #     ROI 만 → 띠가 레일 높이라 ROI 안에 띠 점이 없어 10/10 실패
+            #     띠 자동만 → 레일이 섞여 배근각이 -5.5도 튄다
+            # 왜 필요한가: 기본 띠(135~190)는 이 테스트베드에서 상부근이 아니라
+            #   **프레임 레일(154mm)** 을 잡는다. 실제 상부근은 데크 위 128mm 다.
+            #   그러면 hb·배근각·Q 가 레일에서 나오고 drop_lower_layer 의 층
+            #   판정이 26mm 어긋난 기준으로 돈다.
+            # 실측 효과 (검출 5회, 2026-12-02 장비):
+            #   롤 범위 0.036도 (전 0.19~0.27 sigma) → Y 보정 요동 2~3mm → 0.14mm
+            #   deck_h 127.5 범위 0.4mm (전 154, 레일)
+            #   교차점 h_rel 중앙값 1.7~2.2mm (전 -17~-35)
+            #   배근각 범위 0.21도 (전 ±0.7~1.7)
+            # ⚠ ROI 는 **카메라 장착 상태 기준**이다. 장착이 바뀌면 다시 그릴 것.
+            # ⚠ refine_roi_gun 은 **검출 표준 자세(X0·Y175·1번)** 에서만 맞다.
+            # ⚠⚠ 끄려면 stage_camera.yaml 의 b 와 tying_planner 의
+            #    roll_coef_mm_per_deg(-8.60)/roll_ref_deg(1.139) 도 3차 값으로
+            #    함께 되돌릴 것 — 롤 척도가 바뀌므로 한 쌍이다.
+            'refine_roi_poly': [430, 70, 900, 70, 1030, 580, 260, 580],
+            'refine_roi_gun': [590, 0, 920, 230],
+            'refine_plane_svd': True,
+            'refine_band_auto': True,
+        }],
         condition=IfCondition(LaunchConfiguration('use_camera')),
         respawn=True, respawn_delay=5.0,
     )

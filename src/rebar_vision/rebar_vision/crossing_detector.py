@@ -206,6 +206,26 @@ class CrossingDetector(Node):
         self.declare_parameter('local_refine_radius_mm', 60.0)
         self.declare_parameter('refine_band_mm', [135.0, 190.0])   # 데크 위 상부근 높이 띠 (실측 167~173)
         self.declare_parameter('refine_roi_u', [260, 1020])        # 컬러 화소 열 범위 — 좌우 프레임 레일 제외
+        # ── 평면 적합 ROI·띠 개선 (2026-12-02, docs/ROI_frame_model_20261202.md) ──
+        # ⚠⚠ **지금 띠(135~190)는 철근이 아니라 프레임 레일을 잡고 있다.**
+        #   이 테스트베드의 상부근은 데크 위 **128mm** 인데 레일이 154mm 라,
+        #   hb·배근각·Q 가 전부 레일에서 나온다. drop_lower_layer 의 층 판정이
+        #   26mm 어긋난 기준으로 돌고, 롤도 ±0.19~0.27° 흔들린다.
+        # ⚠ **셋을 따로 켜면 안 된다.** 실측:
+        #     ROI 만  → 띠가 레일 높이라 ROI 안에 띠 점이 없어 **10/10 실패**
+        #     띠만    → 레일이 섞여 배근각이 -5.5° 튄다
+        #     셋 다   → 롤 ±0.03°, hb 127~130 (= 진짜 상부근)
+        # ⚠ ROI 는 **카메라 장착 상태 기준**이다. 장착이 바뀌면 다시 그릴 것.
+        # ⚠ refine_roi_gun 은 **검출 표준 자세(X0·Y175·1번)** 에서만 맞다.
+        # 기본값 = 꺼짐 → 켜기 전과 동작이 같다.
+        # ⚠ 기본값을 `[]` 로 두면 rclpy 가 **BYTE_ARRAY** 로 추론해 정수 배열을
+        #   넣을 수 없다 ("Wrong parameter type, expected Type.BYTE_ARRAY").
+        #   `[0]` 으로 두면 INTEGER_ARRAY 가 되고, 길이 검사(>=6 / ==4)가
+        #   그대로 "꺼짐" 판정이 된다.
+        self.declare_parameter('refine_roi_poly', [0])  # [u,v, u,v, ...] 시계방향, 6개 미만 = 안 씀
+        self.declare_parameter('refine_roi_gun', [0])   # [u0,v0,u1,v1] 결속건 가림 상자, 4개 아니면 안 씀
+        self.declare_parameter('refine_plane_svd', False)   # RANSAC 뒤 인라이어 SVD 재적합
+        self.declare_parameter('refine_band_auto', False)   # 상부근 띠를 높이 히스토그램으로 자동
         # ⚠ [2026-11-18] **하부근 가짜 교차점 제외** (`local_refine` 이 켜져 있어야 동작).
         #   상부근 띠 중앙값(`deck_h_mm`)보다 `drop_below_mm` 넘게 낮은 검출을 결과에서 뺀다.
         #   실측 2026-11-18: 상부근 0~-13mm / 하부근 -110~-129mm — 둘 사이가 넓다.
@@ -464,8 +484,24 @@ class CrossingDetector(Node):
                 band = [float(x) for x in g('refine_band_mm').value]
                 roi = [int(x) for x in g('refine_roi_u').value]
                 Kd = (fx * scale[0], fy * scale[1], cx * scale[0], cy * scale[1])
-                fm, fm_why = frame_model(np.asarray(dimg, np.float32), Kd, band=tuple(band),
-                                         roi_u=(roi[0] * scale[0], roi[1] * scale[0]))
+                poly = [int(x) for x in (g('refine_roi_poly').value or [])]
+                mask = None
+                if len(poly) >= 6:
+                    mask = np.zeros(np.asarray(dimg).shape[:2], np.uint8)
+                    pts = (np.array(poly, np.float32).reshape(-1, 2)
+                           * np.array(scale, np.float32)).astype(np.int32)
+                    cv2.fillPoly(mask, [pts], 1)
+                    gb = [int(x) for x in (g('refine_roi_gun').value or [])]
+                    if len(gb) == 4:
+                        mask[int(gb[1] * scale[1]):int(gb[3] * scale[1]),
+                             int(gb[0] * scale[0]):int(gb[2] * scale[0])] = 0
+                fm, fm_why = frame_model(
+                    np.asarray(dimg, np.float32), Kd, band=tuple(band),
+                    roi_u=((0, 10 ** 9) if mask is not None
+                           else (roi[0] * scale[0], roi[1] * scale[0])),
+                    roi_mask=mask,
+                    refine_plane=bool(g('refine_plane_svd').value),
+                    auto_band=bool(g('refine_band_auto').value))
             except Exception as e:                       # 보정이 검출을 막으면 안 된다
                 fm, fm_why = None, f'예외 {type(e).__name__}: {e}'
             t_fm = time.time() - t_fm
@@ -523,7 +559,13 @@ class CrossingDetector(Node):
                 info.update({'dir1_cam': [round(float(x), 5) for x in fm['dir1']],
                              'normal_cam': [round(float(x), 5) for x in fm['n']],
                              'deck_h_mm': round(fm['hb'], 1), 'n_lines': fm['n_lines'],
-                             'spread_deg': round(fm['spread'], 3)})
+                             'spread_deg': round(fm['spread'], 3),
+                             # ⚠ 실제로 쓴 띠를 남긴다 — auto_band 면 프레임마다
+                             #   달라지므로 안 적으면 나중에 재현이 안 된다.
+                             'band_mm': [round(x, 1) for x in fm.get('band', band)],
+                             'roi_poly': bool(mask is not None),
+                             'plane_svd': bool(g('refine_plane_svd').value),
+                             'band_auto': bool(g('refine_band_auto').value)})
             self.grid_info_pub.publish(String(data=_json.dumps(info, ensure_ascii=False)))
             if drop_on:
                 self.get_logger().info(f"하부근 제외 {n_low}개 (상부근보다 {drop_lim:.0f}mm 넘게 낮음)")
