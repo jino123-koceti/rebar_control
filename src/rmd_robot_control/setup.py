@@ -9,7 +9,7 @@ setup(
     version='0.1.0',
     packages=[package_name],
     # ui_bridge 가 __file__ 옆에서 찾는다. 빠지면 UI 가 500 을 낸다
-    package_data={package_name: ['ui_page.html']},
+    package_data={package_name: ['ui_page.html', 'ui_page_v2.html']},
     data_files=[
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),

@@ -69,6 +69,14 @@ class SafetyNode(Node):
         # 범퍼를 주행 차단으로 쓸지 (배선 확인 전에는 끌 수 있게 둔다)
         self.declare_parameter('use_bumpers', True)
         self.declare_parameter('use_limits', True)
+        # ⚠ [2026-12-03] **데크끝 차단 켜기/끄기.** 기본 켜짐 (지금까지 동작).
+        #   작은 테스트베드(배근 매트 길이 ~1m)에서는 앞뒤가 늘 "데크 끝" 이라 주행이 막힌다 —
+        #   ZED 를 서비스에 넣은 날(2026-12-03) 시연 경로가 바로 멈췄다. 시연 때만 끈다
+        #   (ui_v2.yaml). 끄면 판정은 계속 받되(태블릿·기록용) **주행을 막지 않고**,
+        #   데크끝 입력이 끊겨도 '입력 두절' 로 세우지 않는다.
+        #   ⚠ 현장에서는 반드시 켠다. 태블릿 상단에 꺼짐 경고가 뜬다.
+        #   tick 마다 읽는다 — `ros2 param set /safety_node use_deck_edge true` 가 바로 먹는다.
+        self.declare_parameter('use_deck_edge', True)
 
         g = self.get_parameter
         self.input_timeout = float(g('input_timeout').value)
@@ -141,7 +149,9 @@ class SafetyNode(Node):
     def _stale(self):
         """한 번이라도 받은 입력 중 갱신이 끊긴 것들."""
         now = time.time()
-        return [k for k, t in self.seen.items() if now - t > self.input_timeout]
+        deck_on = bool(self.get_parameter('use_deck_edge').value)
+        return [k for k, t in self.seen.items()
+                if now - t > self.input_timeout and (deck_on or k != 'deck')]
 
     def tick(self):
         s = SafetyState()
@@ -176,13 +186,14 @@ class SafetyNode(Node):
             s.block_backward = True
             reasons.append("장애물 감지")
 
-        for d in self.deck_block:
-            if d in ('forward', 'front'):
-                s.block_forward = True
-            elif d in ('backward', 'rear'):
-                s.block_backward = True
-        if self.deck_block:
-            reasons.append(f"데크끝: {', '.join(self.deck_block)}")
+        if bool(self.get_parameter('use_deck_edge').value):
+            for d in self.deck_block:
+                if d in ('forward', 'front'):
+                    s.block_forward = True
+                elif d in ('backward', 'rear'):
+                    s.block_backward = True
+            if self.deck_block:
+                reasons.append(f"데크끝: {', '.join(self.deck_block)}")
 
         blocked = []
         if self.use_limits:

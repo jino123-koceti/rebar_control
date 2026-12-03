@@ -57,6 +57,26 @@ from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     rmd_share = get_package_share_directory('rmd_robot_control')
+    # ⚠ [2026-12-03] **태블릿 UI v2 플래그 — 설치본이 아니라 소스의 yaml 을 읽는다.**
+    #   `--params-file` 은 respawn 때마다 다시 읽히므로, yaml 을 고친 뒤 **그 노드만
+    #   죽이면** 새 값으로 뜬다 (빌드·서비스 재시작 불필요 — 서비스 재시작은 sudo 가
+    #   필요하다). 파일이 없으면 전부 꺼진 것과 같다. 기본값은 파일 안에서도 전부 false.
+    #   대상: navigator·tying_planner (ui_ext), mission_recorder (save_after),
+    #   ui_bridge (v2_cmds·authority_gate·stop_on_manual·stop_extended …)
+    _ui_v2 = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(rmd_share)))),
+        'src', 'rebar_control', 'src', 'rmd_robot_control', 'config', 'ui_v2.yaml')
+    _ui_v2_p = [_ui_v2] if os.path.isfile(_ui_v2) else []
+    # 런치 단위 스위치도 같은 파일의 `launch:` 절에서 읽는다 (서비스 인자는 sudo 가 필요하다).
+    #   파일이 없거나 못 읽으면 전부 꺼짐.
+    _ui_launch = {}
+    try:
+        import yaml as _yaml
+        with open(_ui_v2, encoding='utf-8') as _f:
+            _ui_launch = (((_yaml.safe_load(_f) or {}).get('launch') or {})
+                          .get('ros__parameters') or {})
+    except Exception:
+        _ui_launch = {}
     params = os.path.join(rmd_share, 'config', 'robot_control.yaml')
     try:
         ezi_params = os.path.join(
@@ -93,6 +113,12 @@ def generate_launch_description():
                               description='경로 미션(drive_node + navigator) 기동'),
         # 웹 UI. 명령을 **중계만** 하므로 띄워 둬도 장비는 움직이지 않는다 —
         # 사람이 브라우저에서 눌러야 나간다.
+        # 자율 주행 고리(drive_autonomy_node). 태블릿 UI 의 "현장" 방식이 이것을 부른다.
+        # ⚠ **dry_run 은 ui_v2.yaml 에서 정한다 (기본 true = 계획만, 안 움직인다).**
+        #   이 노드 주석대로 데크끝 안전이 자율 고리에 아직 다 붙지 않았다 —
+        #   false 로 바꾸는 것은 사람이 현장을 보고 정한다 (2026-12-03).
+        DeclareLaunchArgument('use_autonomy', default_value='true',
+                              description='자율 주행 고리(drive_autonomy_node) 기동 — dry_run 은 ui_v2.yaml'),
         DeclareLaunchArgument('use_ui', default_value='true',
                               description='웹 UI 브릿지(HTTP) 기동'),
         DeclareLaunchArgument('ui_port', default_value='8080'),
@@ -107,7 +133,7 @@ def generate_launch_description():
         # ⚠ `stage_accel_dpss` 는 **쓰지 않는다**(0). 전 축에 같은 값을 넣으면
         #   X 가 망가진다 — 축별 값은 `stage_node` 의 `accel_dpss_*` 가 보낸다.
         parameters=[params, {'safety_timeout': safety_timeout,
-                             'stage_accel_dpss': 0.0}],
+                             'stage_accel_dpss': 0.0}] + _ui_v2_p,   # cmd_vel_best_effort 2026-12-03
         remappings=[('cmd_vel', '/cmd_vel'), ('joint_states', '/joint_states'),
                     ('motor_status', '/motor_status')],
         # ⚠⚠ 상부축 가감속. **0x43 은 ROM 에 남지 않아 매 기동 재적용이 필수**라
@@ -154,6 +180,7 @@ def generate_launch_description():
     safety = Node(
         package='rebar_base_control', executable='safety_node.py',
         name='safety_node', output='screen',
+        parameters=_ui_v2_p,                  # use_deck_edge (시연 때 끔) — ui_v2.yaml
         respawn=True, respawn_delay=2.0,
     )
     # L4 권한 중재. 이게 없으면 호밍과 리모콘이 같은 축 토픽에 동시에 써서
@@ -237,7 +264,7 @@ def generate_launch_description():
     stage = Node(
         package='rmd_robot_control', executable='stage_node',
         name='stage_node', output='screen',
-        parameters=[{
+        parameters=_ui_v2_p + [{
             # [2026-10-04] 30 → 60 dps. 30dps 는 출력축 8.7mm/s 라 X 전 행정
             # (453mm)에 52초다. 리모콘이 이미 100dps 로 도는 축이므로 60 은 보수적이다.
             # ⚠ [2026-10-04] yaw 60 → **400 dps**. XY 를 80mm/s 로 올리니 회전이
@@ -521,7 +548,7 @@ def generate_launch_description():
     tying = Node(
         package='rmd_robot_control', executable='tying_sequence',
         name='tying_sequence', output='screen',
-        parameters=[{
+        parameters=_ui_v2_p + [{
             # ⚠ `LaunchConfiguration` 을 그대로 넣으면 **문자열 'false' 가 전달**되고
             #   파이썬에서 빈 문자열이 아니므로 **참으로 평가된다** — 껐는데 켜진다.
             #   저장소의 기존 방식(`safety_timeout`)대로 명시 변환한다.
@@ -583,7 +610,7 @@ def generate_launch_description():
     planner = Node(
         package='rmd_robot_control', executable='tying_planner',
         name='tying_planner', output='screen',
-        parameters=[{
+        parameters=_ui_v2_p + [{
             'plan_only': False,
             # ⚠ [사용자 지시 2026-10-12] **0.5 → 0.6.** 계획에 쓸 교차점의 최소
             #   신뢰도다 (`tying_planner` 가 `/rebar/crossings` 를 걸러낸다).
@@ -837,6 +864,7 @@ def generate_launch_description():
     drive = Node(
         package='rmd_robot_control', executable='drive_node',
         name='drive_node', output='screen',
+        parameters=_ui_v2_p,                  # stall_retry_max 2026-12-03
         condition=IfCondition(LaunchConfiguration('use_mission')),
         respawn=True, respawn_delay=2.0,
     )
@@ -856,7 +884,7 @@ def generate_launch_description():
     navigator = Node(
         package='rmd_robot_control', executable='navigator',
         name='navigator', output='screen',
-        parameters=[{
+        parameters=_ui_v2_p + [{
             # ⚠ `rmd_share` 는 `<ws>/install/rmd_robot_control/share/rmd_robot_control`
             #   이라 **4단계** 올라가야 워크스페이스 뿌리다. 3단계만 올라갔다가
             #   `install/src/...` 가 나와 파일을 못 찾았다 — 그러면 navigator 가
@@ -924,7 +952,7 @@ def generate_launch_description():
             # 작업영역 밖 검출 제외. ⚠ 평면용 refine_roi_poly 보다 **넓은** 다각형이다.
             'drop_outside_roi': True,
             'detect_roi_poly': [330, 30, 990, 30, 1180, 640, 110, 640],
-        }],
+        }] + _ui_v2_p,   # cross_arm_drop 2026-12-03
         condition=IfCondition(LaunchConfiguration('use_camera')),
         respawn=True, respawn_delay=5.0,
     )
@@ -935,9 +963,26 @@ def generate_launch_description():
     #   흘러가 사라진다. 특히 그날 캘리 b 를 다섯 번 바꿨는데, 설정이 안 남으면
     #   "어느 캘리의 결과였나" 를 나중에 못 가린다.
     # respawn 이 안전한 이유: **구독만 한다. 아무것도 발행하지 않는다.**
+    # ── 자율 주행 고리 ────────────────────────────────────────────────────
+    # 2026-12-03 이전에는 런치에 없었다 (손으로 `ros2 run` 해서 시험). 태블릿 UI 의
+    # 현장 방식이 `/autonomy/cmd start` 를 쏘는데 받을 노드가 없어 아무 일도 안 났다.
+    # ⚠⚠ exit_when_done 의 이유("끝난 노드는 장전된 총") 는 respawn 과 부딪친다 —
+    #   끝나면 내려가고 respawn 이 **새 노드(idle)** 로 다시 띄운다. 새 노드는 start 를
+    #   받기 전에는 안 움직이고, dry_run 이면 받아도 안 움직인다. 같은 이름 노드가
+    #   **하나만** 떠 있으므로 11/05 처럼 실주행·드라이런 두 노드가 섞이지 않는다.
+    #   손으로 `ros2 run drive_autonomy_node` 를 **또** 띄우지 말 것 — 그게 11/05 사고다.
+    autonomy = Node(
+        package='rmd_robot_control', executable='drive_autonomy_node',
+        name='drive_autonomy_node', output='screen',
+        parameters=_ui_v2_p,
+        condition=IfCondition(LaunchConfiguration('use_autonomy')),
+        respawn=True, respawn_delay=5.0,
+    )
+
     recorder = Node(
         package='rmd_robot_control', executable='mission_recorder',
         name='mission_recorder', output='screen',
+        parameters=_ui_v2_p,
         respawn=True, respawn_delay=5.0,
     )
 
@@ -951,16 +996,48 @@ def generate_launch_description():
     ui = Node(
         package='rmd_robot_control', executable='ui_bridge',
         name='ui_bridge', output='screen',
-        parameters=[{'port': LaunchConfiguration('ui_port')}],
+        parameters=_ui_v2_p + [{'port': LaunchConfiguration('ui_port')}],
         condition=IfCondition(LaunchConfiguration('use_ui')),
         respawn=True, respawn_delay=3.0,
     )
 
-    return LaunchDescription(args + [
+    # ── 주행 카메라 (ZED X 전·후방) ──────────────────────────────────────
+    # 2026-12-03 이전에는 손으로 `ros2 launch rebar_vision zed_dual.launch.py` 를 띄웠다.
+    # 서비스에 없어서 deck_edge(데크 끝 판정)·자율 주행·태블릿 주행 카메라·rosbag 이 전부
+    # 비어 있었다. ui_v2.yaml 의 launch.use_zed 로 켠다 (기본 꺼짐). 두 대 NEURAL 깊이는
+    # GPU 를 쓴다 — 부하가 문제면 rebar_vision/config/zed_*.yaml 의 depth_mode 를 낮춘다.
+    zed = [IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([PathJoinSubstitution(
+            [FindPackageShare('rebar_vision'), 'launch', 'zed_dual.launch.py'])]))
+    ] if bool(_ui_launch.get('use_zed', False)) else []
+
+    # ── 실내측위 (Marvelmind) ─────────────────────────────────────────────
+    # 고정 비컨 4개 = 작업영역 꼭지점, 이동 비컨(hedge)은 장비에 USB, 모뎀은 노트북(대시보드).
+    # hedge 가 USB 로 자기 위치와 고정 비컨 좌표를 흘려 준다 → 드라이버가 토픽으로,
+    # marvelmind_bridge 가 무효 좌표(flags 비트0)를 걸러 /marvelmind/pose·status 로 낸다.
+    # ⚠ 포트는 by-id 로 연다 — ttyACM 번호는 꽂는 순서로 바뀐다 (Pololu 와 자리를 다툰다).
+    # ui_v2.yaml 의 launch.use_marvelmind 로 켠다 (기본 꺼짐). 2026-12-03
+    _mm_tty = str(_ui_launch.get(
+        'marvelmind_tty',
+        '/dev/serial/by-id/usb-Marvelmind_Robotics_STM32_Virtual_ComPort_3378334C3330-if00'))
+    marvelmind = [
+        Node(package='marvelmind_ros2', executable='marvelmind_ros2',
+             name='marvelmind_ros2', output='screen',
+             parameters=[{'marvelmind_tty_filename': _mm_tty,
+                          'marvelmind_publish_rate_in_hz': 50,
+                          'hedgehog_pos_angle_topic': '/hedgehog_pos_ang',
+                          'beacon_pos_addressed_topic': '/beacons_pos_addressed'}],
+             respawn=True, respawn_delay=5.0),
+        Node(package='rmd_robot_control', executable='marvelmind_bridge',
+             name='marvelmind_bridge', output='screen',
+             parameters=_ui_v2_p, respawn=True, respawn_delay=3.0),
+    ] if bool(_ui_launch.get('use_marvelmind', False)) else []
+
+    return LaunchDescription(zed + marvelmind + args + [
         LogInfo(msg=['리모콘 조작 구성 기동 — 안전 차단: ', use_safety,
                      ' / 호밍은 자동으로 돌지 않는다 (/homing_cmd 로 시작)']),
         motor, lateral, remote_bridge, remote_teleop, ezi_io, safety, mode_arbiter,
         homing, z_watch, stage, tying, planner, camera, cam_watch, cam_watch_side,
         deck_edge, pololu,
-        drive, navigator, detector, recorder, ui,
+        drive, navigator, detector, recorder, ui, autonomy,
     ])

@@ -32,6 +32,17 @@ mm)** 를 쓴다. 둘을 잇는 것은 평면 강체 변환 하나다:
 ⚠ 한 직선 위의 짝만 모으면 θ 는 나오지만 **그 직선에 수직한 방향의 오차를
   못 본다.** `fit` 이 짝의 퍼짐(span)을 같이 돌려주니 호출부가 판단할 것.
 
+## ⚠ 좌우 반전 (2026-12-03 실장비 정렬 주행으로 확인)
+
+거리만으로 만든 비컨 맵은 **거울상 모호성**이 있다 — Dashboard 가 고른 방향이 실제와
+반대일 수 있다. 작업 좌표(x 전진, y 좌측)로 짧은 ㅁ 주행을 해서 맞춰 보니
+반전 없음 잔차 236mm, **반전 47mm** 였다. 그래서 `reflect` 를 둔다:
+
+    reflect = True 면  y → −y  를 먼저 하고 회전·이동
+
+`fit(pairs, allow_reflect=True)` 이면 두 해를 다 풀어 잔차가 작은 쪽을 고른다.
+기본값은 False (옛 동작) — 반전을 허용할지는 호출부가 정한다.
+
 ## 왜 비컨 좌표를 그대로 안 쓰나
 
 `work_area` 의 울타리와 `coverage_map` 의 격자가 전부 작업 좌표에 있다. 측위
@@ -64,7 +75,9 @@ class Frame:
     """맵 프레임(m) → 작업 좌표(mm) 평면 강체 변환."""
 
     def __init__(self, theta_deg=0.0, tx_mm=0.0, ty_mm=0.0, pairs=None,
-                 rms_mm=None, span_mm=None, t=None):
+                 rms_mm=None, span_mm=None, t=None, reflect=False, rms_other_mm=None):
+        self.reflect = bool(reflect)      # 맵 y 를 뒤집고 나서 회전 (거울상 맵)
+        self.rms_other_mm = rms_other_mm  # 다른 손잡이로 맞췄을 때 잔차 (판단 근거)
         self.theta = float(theta_deg)
         self.tx = float(tx_mm)
         self.ty = float(ty_mm)
@@ -80,6 +93,8 @@ class Frame:
         c = math.cos(math.radians(self.theta))
         s = math.sin(math.radians(self.theta))
         xm, ym = float(x_m) * M_TO_MM, float(y_m) * M_TO_MM
+        if self.reflect:
+            ym = -ym
         return (c * xm - s * ym + self.tx, s * xm + c * ym + self.ty)
 
     def inverse(self, u_mm, v_mm):
@@ -87,22 +102,38 @@ class Frame:
         c = math.cos(math.radians(self.theta))
         s = math.sin(math.radians(self.theta))
         du, dv = float(u_mm) - self.tx, float(v_mm) - self.ty
-        return ((c * du + s * dv) / M_TO_MM, (-s * du + c * dv) / M_TO_MM)
+        x, y = (c * du + s * dv) / M_TO_MM, (-s * du + c * dv) / M_TO_MM
+        return (x, -y) if self.reflect else (x, y)
 
     def is_identity(self):
-        return (abs(self.theta) < 1e-9 and abs(self.tx) < 1e-9
+        return (not self.reflect and abs(self.theta) < 1e-9 and abs(self.tx) < 1e-9
                 and abs(self.ty) < 1e-9)
 
     # ---- 맞추기 ----
     @classmethod
-    def fit(cls, pairs):
+    def fit(cls, pairs, allow_reflect=False):
         """짝 `[(x_m, y_m, u_mm, v_mm), ...]` 2개 이상 → `Frame`.
+
+        `allow_reflect` 면 맵 y 를 뒤집은 해도 풀어 잔차가 작은 쪽을 고른다
+        (고른 쪽 `reflect`, 다른 쪽 잔차는 `rms_other_mm`)."""
+        if allow_reflect:
+            a = cls._fit1(pairs, False)
+            b = cls._fit1(pairs, True)
+            best, other = (a, b) if a.rms_mm <= b.rms_mm else (b, a)
+            best.rms_other_mm = other.rms_mm
+            return best
+        return cls._fit1(pairs, False)
+
+    @classmethod
+    def _fit1(cls, pairs, reflect):
+        """한 손잡이(반전 여부 고정)로 푼다.
 
         회전 전용 닫힌 해다. 반환 `Frame` 의 `rms_mm` 은 잔차, `span_mm` 은 맵
         쪽 짝이 퍼진 거리(최대 두 점 간)다 — **둘을 같이 봐야 한다.** 짝이
         몰려 있으면 잔차가 작아도 변환은 못 믿는다.
         """
-        P = [tuple(float(v) for v in p) for p in pairs]
+        P0 = [tuple(float(v) for v in p) for p in pairs]
+        P = [(p[0], -p[1], p[2], p[3]) for p in P0] if reflect else P0
         if len(P) < 2:
             raise ValueError(f'변환에는 짝 2개 이상이 필요하다 (지금 {len(P)})')
         n = len(P)
@@ -130,9 +161,9 @@ class Frame:
         c, s = math.cos(math.radians(theta)), math.sin(math.radians(theta))
         tx = mu - (c * mx - s * my)
         ty = mv - (s * mx + c * my)
-        f = cls(theta, tx, ty, pairs=P, span_mm=span)
+        f = cls(theta, tx, ty, pairs=P0, span_mm=span, reflect=reflect)
         err = [math.hypot(u - p[2], v - p[3])
-               for p in P for u, v in [f.apply(p[0], p[1])]]
+               for p in P0 for u, v in [f.apply(p[0], p[1])]]
         f.rms_mm = math.sqrt(sum(e * e for e in err) / n)
         return f
 
@@ -158,6 +189,8 @@ class Frame:
             'ty_mm': round(self.ty, 1),
             'rms_mm': None if self.rms_mm is None else round(self.rms_mm, 2),
             'span_mm': None if self.span_mm is None else round(self.span_mm, 1),
+            'reflect': self.reflect,
+            'rms_other_mm': None if self.rms_other_mm is None else round(self.rms_other_mm, 2),
             'pairs': [[round(p[0], 4), round(p[1], 4),
                        round(p[2], 1), round(p[3], 1)] for p in self.pairs],
             'saved_at': time.strftime('%Y-%m-%d %H:%M:%S',
@@ -168,7 +201,8 @@ class Frame:
     def from_dict(cls, d):
         return cls(d.get('theta_deg', 0.0), d.get('tx_mm', 0.0),
                    d.get('ty_mm', 0.0), pairs=d.get('pairs') or [],
-                   rms_mm=d.get('rms_mm'), span_mm=d.get('span_mm'))
+                   rms_mm=d.get('rms_mm'), span_mm=d.get('span_mm'),
+                   reflect=bool(d.get('reflect', False)), rms_other_mm=d.get('rms_other_mm'))
 
     def save(self, path=None):
         import yaml
@@ -176,7 +210,7 @@ class Frame:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w') as f:
             f.write('# Marvelmind 맵 좌표(m) → 작업 좌표(mm) 변환\n')
-            f.write('#   (U, V) = R(theta) · (x, y) · 1000 + (tx, ty)\n')
+            f.write('#   (U, V) = R(theta) · (x, ±y) · 1000 + (tx, ty)   (reflect 면 y 부호 반전)\n')
             f.write('# ⚠ 맵을 다시 freeze 하거나 삼각대를 옮기면 **무효**다.\n')
             f.write('# ⚠ 작업 좌표는 호밍 원점 기준이다 — 재호밍하면 다시 맞출 것.\n')
             yaml.safe_dump(self.to_dict(), f, allow_unicode=True,
@@ -194,7 +228,7 @@ class Frame:
     def __repr__(self):
         r = '' if self.rms_mm is None else f', 잔차 {self.rms_mm:.1f}mm'
         sp = '' if self.span_mm is None else f', 퍼짐 {self.span_mm:.0f}mm'
-        return (f'<맵→작업 θ {self.theta:+.2f}° '
+        return (f'<맵→작업 {"반전 " if self.reflect else ""}θ {self.theta:+.2f}° '
                 f't ({self.tx:+.0f}, {self.ty:+.0f})mm{r}{sp}, '
                 f'짝 {len(self.pairs)}개>')
 
@@ -267,6 +301,22 @@ def _selftest():
     check('좁은 퍼짐 경고', any('퍼짐' in w or '안에만' in w
                             for w in tight.warnings()))
     check('짝 2개 경고', any('2개' in w for w in Frame.fit(pairs[:2]).warnings()))
+
+    # 좌우 반전된 맵 — allow_reflect 로 되찾고, 반전 없이 맞추면 잔차가 커야 한다
+    mirror = Frame(-14.0, 300.0, 1600.0, reflect=True)
+    mp = [(x, y) + mirror.apply(x, y) for x, y in maps]
+    fr = Frame.fit(mp, allow_reflect=True)
+    print(f'  반전 참값 {mirror}')
+    print(f'  반전 적합 {fr}')
+    check('반전 판정', fr.reflect, True)
+    near('반전 θ 복원', fr.theta, -14.0, 1e-6)
+    near('반전 잔차 0', fr.rms_mm, 0.0, 1e-6)
+    check('반전 없이 풀면 잔차 큼', Frame.fit(mp).rms_mm > 100.0)
+    xr, yr = fr.inverse(*fr.apply(0.7, -1.1))
+    near('반전 왕복 x', xr, 0.7, 1e-9)
+    near('반전 왕복 y', yr, -1.1, 1e-9)
+    check('반전 저장 왕복', Frame.from_dict(fr.to_dict()).reflect, True)
+    check('반전 아니면 기본 그대로', Frame.fit(pairs, allow_reflect=True).reflect, False)
 
     # 저장 왕복
     d = f.to_dict()

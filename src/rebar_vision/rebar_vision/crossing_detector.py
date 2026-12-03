@@ -275,6 +275,22 @@ class CrossingDetector(Node):
         #   그리고 진짜 교차점에서 한쪽 철근 깊이가 통째로 빠지면 선으로 보여
         #   버려질 수 있는데, 그 오류는 아직 관측하지 못했다. 가짜를 더 모아
         #   확인한 뒤에 켤 것.
+        # ── 교차 철근 높이 판정 (팔 높이) [2026-12-03] ─────────────────────
+        # ⚠⚠ PCA 모양 판정은 이 장비의 하부근 가짜를 **못 거른다** — 사용자가 지목한 가짜
+        #   (636,504) 가 5개 미션에서 PCA 1.8~2.7 로 진짜(1.1~5)와 같은 범위였다. 깊이 화면에서는
+        #   위 철근(가로)만 보이고 아래 철근(트러스 하현재)은 ~100mm 아래라 "십자" 로 남는다.
+        # 어떻게 가르나: 검출점에서 두 배근 방향(dir1·법선×dir1)으로 25~55mm 나가며, 옆으로 ±12mm
+        #   안에서 **가장 높은 면**이 검출점보다 얼마나 낮은지(drop)를 잰다. 진짜 교차점은 네 방향
+        #   모두 철근이 있어 drop 이 -5~15mm(철근 한 굵기). 가짜는 아래 철근 방향 **양쪽**이 90~100mm
+        #   (하현재) 또는 바닥 — 한 방향 쌍이 양쪽 다 `cross_arm_drop_mm` 를 넘으면 가짜.
+        #   실측 2026-12-03: 지목 가짜 5/5 (93~100mm), 같은 미션 진짜 결속점 0 오탐 (최대 15mm).
+        #   오후 미션의 걸린 점 8개를 사진으로 보니 하현재·바닥 테이프와 겹친 자리였다 (결속은
+        #   "성공" 했지만 상부근 하나만 묶었다).
+        # ⚠ 옆으로 ±12mm 를 보는 이유: 검출점이 교차점에서 철근 굵기만큼 비켜 있으면 직선으로만
+        #   재서 세로근을 놓쳤다 (오탐). ⚠ 한쪽만 깊은 것(철근 끝·영상 가장자리)은 가짜로 안 본다.
+        # 값은 늘 계산해 grid_info 의 `arm_drop_mm` 에 남긴다. 빼는 것은 `cross_arm_drop` 일 때만.
+        self.declare_parameter('cross_arm_drop', False)
+        self.declare_parameter('cross_arm_drop_mm', 40.0)
         self.declare_parameter('cross_pca_on', False)
         self.declare_parameter('cross_pca_thr', 10.0)
         self.declare_parameter('cross_pca_crop_px', 100)
@@ -521,6 +537,7 @@ class CrossingDetector(Node):
         drop_on = fm is not None and bool(g('drop_lower_layer').value)
         drop_lim = float(g('drop_below_mm').value)
         n_low = 0
+        n_arm, arm_out = 0, []
         # 작업영역 밖 검출 제외 (평면용 refine_roi_poly 와 **다른** 넓은 다각형)
         n_out = 0
         drop_roi = None
@@ -596,6 +613,24 @@ class CrossingDetector(Node):
                 if drop_on and h_rel < -drop_lim:
                     n_low += 1
                     continue                   # 하부근 — 결속 대상 아님
+                # 교차 철근 높이 판정 — 늘 재서 남기고, 켜져 있을 때만 뺀다 (파라미터 주석)
+                try:
+                    arms = self._arm_drops(dimg, scale, np.asarray(r if r is not None else p, float), fm)
+                except Exception as e:
+                    arms = None
+                    self.get_logger().warning(f'팔 높이 판정 실패 — {type(e).__name__}: {e}',
+                                              throttle_duration_sec=10.0)
+                if arms is not None:
+                    lim_a = float(g('cross_arm_drop_mm').value)
+                    under = any(a is not None and b is not None and min(a, b) > lim_a
+                                for a, b in ((arms[0], arms[1]), (arms[2], arms[3])))
+                    grid_rows[-1]['arm_drop_mm'] = [None if a is None else round(a, 1) for a in arms]
+                    grid_rows[-1]['under_cross'] = bool(under)
+                    if under and bool(g('cross_arm_drop').value):
+                        grid_rows[-1]['dropped'] = True
+                        n_arm += 1
+                        arm_out.append((ui, vi, arms))
+                        continue               # 위·아래 층이 겹쳐 보이는 가짜 교차점
                 if used:
                     p = np.asarray(r, dtype=float)
             if drop_roi is not None and cv2.pointPolygonTest(
@@ -630,6 +665,16 @@ class CrossingDetector(Node):
             self.grid_info_pub.publish(String(data=_json.dumps(info, ensure_ascii=False)))
             if drop_on:
                 self.get_logger().info(f"하부근 제외 {n_low}개 (상부근보다 {drop_lim:.0f}mm 넘게 낮음)")
+            if n_arm:
+                self.get_logger().warning(
+                    f"층 겹침 가짜 교차점 {n_arm}개 제외 (교차 철근이 양쪽 다 "
+                    f"{float(g('cross_arm_drop_mm').value):.0f}mm 넘게 낮음): "
+                    + ", ".join(f"({u},{v}) " + "/".join('-' if a is None else f"{a:.0f}" for a in arms)
+                                for u, v, arms in arm_out))
+            else:
+                flag = [(r_['u'], r_['v']) for r_ in grid_rows if r_.get('under_cross')]
+                if flag:
+                    self.get_logger().info(f"층 겹침 의심 {len(flag)}개 (기록만, cross_arm_drop 꺼짐): {flag}")
             if n_out:
                 self.get_logger().info(f"작업영역 밖 제외 {n_out}개 (detect_roi_poly)")
             mvs = [r['move_mm'] for r in grid_rows if r['move_mm'] is not None]
@@ -698,6 +743,46 @@ class CrossingDetector(Node):
             + (f" → 모양 {n_layer_ok - n_pca}개" if n_pca else "")
             + f" → 출력 {len(dets)}개, 좌표계 {frame}")
         self._debug_png(bgr, merged, dets, scale, dimg)
+
+    def _arm_drops(self, dimg, scale, P, fm, rs=(25.0, 35.0, 45.0, 55.0),
+                   lat=(-12.0, -6.0, 0.0, 6.0, 12.0)):
+        """검출점 P(카메라, mm)에서 네 배근 방향으로 철근 윗면이 얼마나 낮은가 [+dir1, -dir1, +dir2, -dir2].
+
+        근거는 `cross_arm_drop` 파라미터 주석. 못 잰 방향은 None.
+        """
+        fx, fy, cx, cy = self.K
+        d = np.asarray(dimg, np.float32)
+        h, w = d.shape[:2]
+        up = np.asarray(fm['n'], float)
+        up = up / np.linalg.norm(up)
+        d1 = np.asarray(fm['dir1'], float)
+        d1 = d1 - d1.dot(up) * up
+        d1 = d1 / np.linalg.norm(d1)
+        d2 = np.cross(up, d1)
+        out = []
+        for dv, side in ((d1, d2), (-d1, d2), (d2, d1), (-d2, d1)):
+            best = None
+            for r in rs:
+                for l in lat:
+                    X = P + dv * r + side * l
+                    if X[2] <= 1.0:
+                        continue
+                    u = (X[0] * fx / X[2] + cx) * scale[0]
+                    v = (X[1] * fy / X[2] + cy) * scale[1]
+                    ui, vi = int(round(u)), int(round(v))
+                    if not (0 <= ui < w and 0 <= vi < h):
+                        continue
+                    patch = d[max(0, vi - 2):vi + 3, max(0, ui - 2):ui + 3]
+                    patch = patch[patch > 0]
+                    if patch.size == 0:
+                        continue
+                    z = float(patch.min())                  # 창에서 가장 가까운 점 = 철근 윗면
+                    q = np.array([(ui / scale[0] - cx) * z / fx,
+                                  (vi / scale[1] - cy) * z / fy, z])
+                    drop = float((P - q).dot(up))           # + = 검출점보다 낮다
+                    best = drop if best is None else min(best, drop)
+            out.append(best)
+        return out
 
     def _cross_pca(self, dets, dimg, scale, fm):
         """교차점 모양 판정 — 같은 층 화소가 **십자인가 선인가**. (남길 것, 버린 것)

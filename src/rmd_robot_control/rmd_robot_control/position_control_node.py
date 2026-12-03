@@ -311,11 +311,25 @@ class PositionControlNode(Node):
         # ⚠ 큐 깊이 1. 2026-09-30 실측: 깊이 10 이면 들어오는 36Hz 를 19Hz 로 처리하면서
         #   밀린 10개(≈280ms)를 순서대로 처리해 조작이 그만큼 늦게 반응했다.
         #   제어 명령은 **최신값만** 의미가 있으므로 오래된 것은 버리는 게 맞다.
+        # ⚠⚠ [2026-12-03 리허설] RELIABLE 구독이 **90초 동안 한 개도 안 받았다** — drive_node 는
+        #   0.08m/s 를 계속 보냈고 이 노드는 다른 토픽(스테이지 관절)은 정상 처리했다. 끝난 뒤 옛
+        #   메시지가 0.08/0/0.08/0 으로 뒤섞여 몰려 들어왔다 → 신뢰 전송이 잃은 표본을 기다리며 뒤를
+        #   붙잡은 것으로 본다. 주행 명령은 20Hz 로 새로 오니 **최신값만**(BEST_EFFORT) 받는다.
+        #   정지 안전은 그대로: cmd_vel 0.5초 두절 워치독 + 모터 0xB3 통신두절 보호.
+        self.declare_parameter('cmd_vel_best_effort', False)
+        if bool(self.get_parameter('cmd_vel_best_effort').value):
+            from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+            _q = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                            reliability=ReliabilityPolicy.BEST_EFFORT,
+                            durability=DurabilityPolicy.VOLATILE)
+            self.get_logger().info('cmd_vel 구독 BEST_EFFORT (최신값만)')
+        else:
+            _q = 1
         self.cmd_vel_subscription = self.create_subscription(
             Twist,
             'cmd_vel',
             self.cmd_vel_callback,
-            1
+            _q
         )
         
         self.joint_state_publisher = self.create_publisher(

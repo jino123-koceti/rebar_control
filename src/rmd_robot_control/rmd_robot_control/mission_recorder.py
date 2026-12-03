@@ -99,6 +99,20 @@ class MissionRecorder(Node):
         self.declare_parameter('tail_sec', 20.0)
         # grid_info 가 이만큼 멎으면 "검출 묶음이 끝났다" 로 본다
         self.declare_parameter('gi_quiet_sec', 2.5)
+        # ⚠ [2026-12-03] **결속 후 사진.** 한 자리 결속이 끝나 검출 자세로 돌아오면
+        #   (`/plan/status` → done) 같은 코너 폴더에 `after.png` 를 한 장 더 뜬다.
+        #   검출 전 `color.png` 와 같은 자세라 그대로 겹쳐 비교된다 — 태블릿 리포트의
+        #   "결속 전/후" 와 나중의 결속 성공 자동 판정에 쓴다. 기본 꺼짐.
+        self.declare_parameter('save_after', False)
+        # 복귀 직후는 스테이지가 막 멈춘 참이라 한 박자 기다린다
+        self.declare_parameter('after_delay_sec', 1.5)
+        # ⚠ [2026-12-03] **언제 찍나.** 'done' = 복귀 끝(옛 동작). 'park' = 마지막 점을 끝내고
+        #   복귀를 **시작하는 순간**. navigator 가 복귀 중에 주행을 겹쳐 시작하므로(drive_overlap)
+        #   'done' 에서는 이미 다음 자리로 가는 중이었다 — 13:33 미션에서 1번 자리 사진이 주행
+        #   300 중 256mm 간 뒤에 찍혀 2번 자리 '결속 전' 과 같은 장면이 됐다.
+        #   'park' 는 건이 마지막 점 위에 있어 화면 일부를 가릴 수 있지만 **장소는 맞다.**
+        #   찍는 순간 주행 중이면 after_meta 에 stale=true 로 남긴다.
+        self.declare_parameter('after_on', 'done')
 
         self.root = _root(os.path.dirname(os.path.abspath(__file__)))
         self.gi_quiet = float(self.get_parameter('gi_quiet_sec').value)
@@ -116,6 +130,10 @@ class MissionRecorder(Node):
         self.t_end = None
         self._lock = threading.Lock()
         self._last = {}              # 변화 감지용
+        self._plan_ph = None         # 직전 plan phase (after 트리거)
+        self._after_at = None        # 이 시각이 지나면 after 를 뜬다
+        # after 는 1Hz _tick 로는 늦다 (주행이 곧 시작된다) — 0.1s 로 따로 본다
+        self.create_timer(0.1, self._after_tick)
 
         self.create_subscription(String, '/mission/status',
                                  lambda m: self._on('mission', m), 10)
@@ -154,7 +172,16 @@ class MissionRecorder(Node):
         if key == 'mission':
             self._lifecycle('mission', d.get('phase'))
         elif key == 'plan':
-            self._lifecycle('plan', d.get('phase'))
+            ph = d.get('phase')
+            when = str(self.get_parameter('after_on').value or 'done')
+            trig = ((when == 'park' and ph == 'park' and self._plan_ph == 'run')
+                    or (when != 'park' and ph == 'done' and self._plan_ph in ('run', 'park')))
+            if (trig and self.sess
+                    and bool(self.get_parameter('save_after').value)):
+                self._after_at = time.time() + float(
+                    self.get_parameter('after_delay_sec').value)
+            self._plan_ph = ph
+            self._lifecycle('plan', ph)
         # 바뀐 것만 적는다 — 1Hz 로 같은 값을 쌓으면 파일만 커진다
         sig = json.dumps(d, sort_keys=True, ensure_ascii=False)
         if self.sess and self._last.get(key) != sig:
@@ -295,6 +322,46 @@ class MissionRecorder(Node):
         }, open(os.path.join(d, 'meta.json'), 'w', encoding='utf-8'),
             ensure_ascii=False, indent=2)
         self.get_logger().info(f'[기록] 코너 {self.corner} 스냅샷 — {d}')
+
+    def _after_tick(self):
+        if self._after_at is None or time.time() < self._after_at or self.sess is None:
+            return
+        self._after_at = None
+        with self._lock:
+            try:
+                self._dump_after()
+            except Exception as e:
+                self.get_logger().error(f'결속 후 사진 실패 — {type(e).__name__}: {e}')
+
+    def _dump_after(self):
+        """지금 코너 폴더에 결속 후 영상 한 장과 점별 결과."""
+        col = self.S.get('color')
+        if col is None or self.corner < 1:
+            return self.get_logger().warning('결속 후 사진 건너뜀 — 영상이 없거나 코너 스냅샷 전')
+        import cv2
+        d = os.path.join(self.sess, f'corner_{self.corner:02d}')
+        os.makedirs(d, exist_ok=True)
+        a = np.frombuffer(col.data, np.uint8).reshape(col.height, col.width, -1)
+        bgr = cv2.cvtColor(a, cv2.COLOR_RGB2BGR) if col.encoding == 'rgb8' else a
+        cv2.imwrite(os.path.join(d, 'after.png'), bgr)
+        pl = self.S.get('plan') or {}
+        drv = self.S.get('drive') or {}
+        stale = bool(drv.get('moving'))
+        if stale:
+            self.get_logger().warning(
+                f'결속 후 사진을 찍는 순간 주행 중이었다 (moved {drv.get("moved_mm")}mm) — '
+                f'장소가 다를 수 있다 (after_on={self.get_parameter("after_on").value})')
+        json.dump({
+            't': time.time(), 'captured': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'after_on': str(self.get_parameter('after_on').value),
+            'stale': stale, 'drive': {'moving': drv.get('moving'), 'moved_mm': drv.get('moved_mm')},
+            'plan_phase': pl.get('phase'),
+            'corner': self.corner, 'points': pl.get('points'),
+            'rejected': pl.get('rejected'), 'stage': self.S.get('stage'),
+            'image_stamp': [col.header.stamp.sec, col.header.stamp.nanosec],
+        }, open(os.path.join(d, 'after_meta.json'), 'w', encoding='utf-8'),
+            ensure_ascii=False, indent=2)
+        self.get_logger().info(f'[기록] 코너 {self.corner} 결속 후 사진 — {d}')
 
     def _write_summary(self, d):
         pl = self.S.get('plan') or {}

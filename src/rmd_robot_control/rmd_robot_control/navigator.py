@@ -48,6 +48,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from geometry_msgs.msg import Point
 from std_msgs.msg import Bool, Empty, Float32, Int32, String
 from rebar_base_interfaces.msg import SafetyState
 
@@ -134,6 +135,24 @@ class Navigator(Node):
         #   옮기는 기구라 주행보다 큰 동작이고, 복귀 중 리프팅은 아직 검증하지
         #   않았다. 검증되면 'lateral' 을 더하면 된다.
         self.declare_parameter('drive_overlap_kinds', ['drive'])
+        # ⚠ [2026-12-03] **태블릿 UI 용 — 단계 후 정지·이어서 시작.** 기본 꺼짐.
+        #   `/mission/stop_after` (Bool)  지금 단계를 끝내고 `paused` 로 선다
+        #   `/mission/resume`     (Empty) `paused` 면 다음 단계부터, 중단(`failed`)이면
+        #                                 **끊긴 그 단계를 처음부터** 다시 한다
+        #   navigator 에는 일시정지가 없다 — 단계 중간에 세우는 것은 `/mission/abort`
+        #   뿐이다. 그래서 "멈춤" 은 **단계 경계에서만** 한다. 중단 뒤 이어서 할 때
+        #   결속 단계는 다시 검출부터 돈다 → 이미 묶은 점을 또 계획할 수 있다.
+        #   UI 가 그걸 알리고 사람이 고르게 한다 (자동으로 건너뛰지 않는다).
+        self.declare_parameter('ui_ext', False)
+        # ⚠ [2026-12-03] **주행 전에 Z 가 내려가 있으면 올리고 기다린다.** 기본 꺼짐.
+        #   전에는 바로 중단했다("호밍하고 다시 시작"). 그런데 결속이 정상으로 끝나도 같은
+        #   자세 복귀면 Z 가 -20(z_clear 범위)에 남는다 — 아무도 올리라고 안 해서 기다려도
+        #   안 올라온다. 켜면 `/stage/goal` 로 Z 만(x,y NaN) lift_z_mm 까지 올리라고 하고
+        #   `/stage/status` 로 확인한다. lift_timeout_sec 안에 못 올라오면(충돌·브레이크·거부)
+        #   그때 중단한다. **복귀 실패(park_ok False)는 그대로 중단** — 자세가 틀렸을 수 있다.
+        self.declare_parameter('lift_z_before_drive', False)
+        self.declare_parameter('lift_z_mm', 0.0)
+        self.declare_parameter('lift_timeout_sec', 15.0)
 
         self.t_drive = float(self.get_parameter('drive_timeout_sec').value)
         self.t_tie = float(self.get_parameter('tie_timeout_sec').value)
@@ -177,6 +196,18 @@ class Navigator(Node):
                                  self._on_path, 10)
         self.create_subscription(Bool, '/mission/repeat',
                                  self._on_repeat, 10)
+        self.ui_ext = bool(self.get_parameter('ui_ext').value)
+        self.zgoal_pub = self.create_publisher(Point, '/stage/goal', 10)
+        self._stage_z = None
+        self._lift_t = None          # Z 올리기를 보낸 시각
+        self.create_subscription(String, '/stage/status', self._on_stage, 10)
+        self.stop_after = False      # 지금 단계 끝나고 멈출 것인가
+        self.resume_at = None        # 이어서 할 단계 번호 (0-based). None = 못 이어 함
+        if self.ui_ext:
+            self.create_subscription(Bool, '/mission/stop_after',
+                                     self._on_stop_after, 10)
+            self.create_subscription(Empty, '/mission/resume',
+                                     lambda m: self._resume(), 10)
 
         self.phase = 'idle'         # idle / run / done / failed
         self.cur = -1
@@ -301,6 +332,12 @@ class Navigator(Node):
     def _on_safety(self, msg):
         self.safety = msg
 
+    def _on_stage(self, msg):
+        try:
+            self._stage_z = ((json.loads(msg.data) or {}).get('current_mm') or {}).get('z')
+        except (ValueError, AttributeError):
+            pass
+
     # ---- 진행 --------------------------------------------------------------
     def _on_path(self, msg):
         """경로를 이름(또는 절대경로)으로 바꾼다.
@@ -313,8 +350,8 @@ class Navigator(Node):
         want = (msg.data or '').strip()
         if not want:
             return
-        if self.phase == 'run':
-            self.get_logger().warning(f'경로 변경 거부 — 미션 실행 중이다 ({want})')
+        if self.phase in ('run', 'paused'):
+            self.get_logger().warning(f'경로 변경 거부 — 미션 {self.phase} 중이다 ({want})')
             return
         path = self.paths.get(want, want)       # 이름이 아니면 경로로 본다
         if not os.path.isfile(path):
@@ -332,6 +369,7 @@ class Navigator(Node):
             self.get_logger().error(f'경로를 바꾸지 못했다 — {bad}. 원래대로 되돌렸다')
             return
         self.path_name = want if want in self.paths else None
+        self.resume_at = None        # 단계 목록이 바뀌었다 — 옛 번호로 이어 하면 안 된다
         self.detail = f'경로 {want} — {len(self.steps)}단계'
         self.get_logger().info(
             f'경로 변경 — {want} ({path}) → {len(self.steps)}단계')
@@ -367,6 +405,8 @@ class Navigator(Node):
             return self._fail('미션이 비어 있다')
         if not lap:
             self.laps = 0           # 새 미션 — 바퀴수를 처음부터 센다
+            self.stop_after = False
+        self.resume_at = None
         self.cur = -1
         self.phase = 'run'
         for s in self.steps:
@@ -383,13 +423,56 @@ class Navigator(Node):
         if self.phase == 'run':
             self.drive_abort.publish(Empty())
             self.plan_abort.publish(Empty())
+            if 0 <= self.cur < len(self.steps):
+                self.resume_at = self.cur          # 끊긴 단계를 처음부터
+        elif self.phase == 'paused':
+            self.resume_at = self.cur + 1          # 끝난 단계 다음부터
+        self.stop_after = False
         self.phase, self.detail = 'failed', f'중단: {why}'
         self.get_logger().warning(self.detail)
         self._publish()
 
+    def _on_stop_after(self, msg):
+        want = bool(msg.data)
+        if want and self.phase != 'run':
+            return self.get_logger().warning('단계 후 정지 거부 — 미션 실행 중이 아니다')
+        self.stop_after = want
+        self.get_logger().info('단계 후 정지 ' + ('예약' if want else '취소'))
+        self._publish()
+
+    def _resume(self):
+        """`paused` → 다음 단계부터. `failed` → 끊긴 단계부터."""
+        if self.phase == 'paused':
+            self.phase = 'run'
+            self.get_logger().info(f'[resume] {self.cur + 2}단계부터 이어서')
+            return self._next()
+        if self.phase != 'failed' or self.resume_at is None:
+            return self.get_logger().warning(
+                f'이어서 할 것이 없다 (지금 {self.phase}) — /mission/start 로 처음부터')
+        if not 0 <= self.resume_at < len(self.steps):
+            return self.get_logger().warning('이어서 할 단계 번호가 범위 밖이다')
+        k = self.resume_at
+        for i, s in enumerate(self.steps):
+            if i >= k:
+                s.state = '대기'
+        self.resume_at = None
+        self.cur = k - 1
+        self.phase = 'run'
+        self.get_logger().warning(f'[resume] 중단된 {k + 1}단계({self.steps[k].text})부터 다시')
+        self._next()
+
     def _next(self):
         if 0 <= self.cur < len(self.steps):
             self.steps[self.cur].state = '완료'
+        # ⚠ 단계 경계에서만 선다. 마지막 단계 뒤에서는 멈출 것이 없다 (그냥 끝난다)
+        if (self.stop_after and self.phase == 'run'
+                and 0 <= self.cur < len(self.steps) - 1):
+            self.stop_after = False
+            self.phase = 'paused'
+            self.detail = (f'{self.cur + 1}단계 끝 — 단계 후 정지. '
+                           f'/mission/resume 로 {self.cur + 2}단계부터')
+            self.get_logger().warning(f'[paused] {self.detail}')
+            return self._publish()
         self.cur += 1
         if self.cur >= len(self.steps):
             self.laps += 1
@@ -407,6 +490,7 @@ class Navigator(Node):
             return self._publish()
         s = self.steps[self.cur]
         s.state = '진행'
+        self._lift_t = None
         self.t_step = time.time()
         self._sent = 0.0
         self._seen = False
@@ -509,17 +593,43 @@ class Navigator(Node):
             moves_base = self._next_kind() in ('drive', 'lateral')
             if park_failed or moves_base:
                 z = (self.plan or {}).get('z_mm')
+                if self._stage_z is not None:
+                    z = self._stage_z            # 플래너 상태(1Hz)보다 새 값
+                lift = bool(self.get_parameter('lift_z_before_drive').value)
+                if (lift and not park_failed and z is not None and z < self.overlap_z):
+                    tz = float(self.get_parameter('lift_z_mm').value)
+                    if self._lift_t is None or time.time() - self._sent_lift > 3.0:
+                        if self._lift_t is None:
+                            self._lift_t = time.time()
+                            self.get_logger().warning(
+                                f"{s.text} 끝 — Z {z:.1f}mm 가 기준 {self.overlap_z:.1f}mm 아래. "
+                                f"주행 전 {tz:.0f}mm 로 올린다")
+                        self._sent_lift = time.time()
+                        self.zgoal_pub.publish(Point(x=float('nan'), y=float('nan'), z=tz))
+                    if time.time() - self._lift_t < float(self.get_parameter('lift_timeout_sec').value):
+                        self.detail = (f"{self.cur + 1}/{len(self.steps)} — 주행 전 Z 올리는 중 "
+                                       f"({z:.1f} → {tz:.0f}mm)")
+                        return
+                    z_note = ' (올리기 시간 초과)'
+                else:
+                    z_note = ''
                 if z is None or z < self.overlap_z:
                     why = '복귀 실패로' if park_failed else f'다음이 {self._next_kind()} 인데'
                     return self._abort(
                         f"{s.text} — {why} Z 가 "
                         + ('미확인' if z is None else f'{z:.1f}mm (기준 '
                                                      f'{self.overlap_z:.1f}mm)')
-                        + ' 이다. 내려간 채로 주행하지 않는다 — 호밍하고 다시 시작')
+                        + f'{z_note} 이다. 내려간 채로 주행하지 않는다 — 호밍하고 다시 시작')
             return self._next()
         if ph == 'failed':
             s.state = f"실패: {(self.plan or {}).get('detail', '')}"
             return self._abort(f'{s.text} — {s.state}')
+        if ph == 'planned':
+            # plan_only(검출 확인) — 사람이 /plan/execute·/plan/skip 할 때까지 선다.
+            # tie_timeout_sec 가 그대로 걸린다 (오래 비우면 중단된다)
+            self.detail = (f"{self.cur + 1}/{len(self.steps)} — tie 검출 확인 대기: "
+                           f"{(self.plan or {}).get('detail', '')}")
+            return
         # ⚠ **복귀 중이면 다음 주행을 먼저 시작한다.** Z 가 올라온 뒤에만,
         #   그리고 다음 단계가 주행·횡이동일 때만이다.
         if (self.overlap and ph == 'park'
@@ -563,6 +673,9 @@ class Navigator(Node):
             'path_choices': sorted(self.paths),
             'repeat': self.repeat,
             'laps': self.laps,
+            'stop_after': self.stop_after,
+            'resume_at': self.resume_at,
+            'ui_ext': self.ui_ext,
         }, ensure_ascii=False)))
 
 

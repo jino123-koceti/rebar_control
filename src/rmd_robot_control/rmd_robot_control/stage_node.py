@@ -369,6 +369,17 @@ class StageNode(Node):
         #   촘촘하면 안 된다** — L1 이 먼저 '도달' 로 손을 떼므로 L4 가 영원히
         #   만족 못 하고 재전송하며 왕복한다 (2026-11-05 실측 2.5초/회차).
         self.declare_parameter('yaw_fine_tol_deg', 1.0)
+        # ⚠ [2026-12-03] **같은 자세 안 건각 미세 조정은 그 자세의 작업영역만 본다.** 기본 꺼짐.
+        #   `/stage/yaw_deg` 검사는 지금·목표 각도 앞뒤 **반 주기(±14.4°)** 안의 자세를 전부
+        #   끌어들인다 (자세 사이에서 출발하는 경우를 위한 보수 규칙). 그래서 대각 결속의
+        #   1° 미세 조정(2번 자세 −6.02° → −4.89°)도 12시·1번까지 지나가는 회전으로 보고
+        #   2번∩12시∩(건 −2.7°) 교집합(Y 76.2~249.9)을 요구했다 — 직전 점이 Y 57mm 라 거부,
+        #   그 점은 실패 (2026-12-03 실장비 두 번). `tying_sequence` 는 같은 자세 미세
+        #   조정에 후퇴를 안 하도록 설계돼 있어(diag_max_dev_deg 1.4° < tol_gun) 둘이 어긋났다.
+        #   켜면: 지금·목표가 **둘 다 같은 자세의 판별 허용(tol_gun) 안**일 때만 그 자세 하나로
+        #   검사한다 — 실제로 이웃 자세를 지나지 않는다. 그 밖은 기존 규칙 그대로.
+        #   호출마다 읽는다 (`ros2 param set` 즉시 반영).
+        self.declare_parameter('fine_yaw_same_pose', False)
         self.declare_parameter('yaw_fine_speed_dps', 60.0)  # 회차 회전 속도
         # ⚠⚠ [2026-11-18] **재보정이 회전 방향을 뒤집으면 백래시만큼 반대로 넘친다.**
         #   장비 시험(가감속 1000~2000): 재보정이 난 회전은 전부 -0.32 → +0.37 처럼 반대쪽으로
@@ -889,6 +900,15 @@ class StageNode(Node):
         if not span:                      # 아주 짧은 이동 — 가장 가까운 자세로
             span = [min(poses, key=lambda k: abs(poses[k]['gun'] - want_gun))]
         base = min(poses, key=lambda k: abs(poses[k]['gun'] - now_gun))
+        if bool(self.get_parameter('fine_yaw_same_pose').value):
+            tol = float(info.get('tol_gun') or 1.5)
+            near_w = min(poses, key=lambda k: abs(poses[k]['gun'] - want_gun))
+            if (near_w == base and abs(poses[base]['gun'] - now_gun) <= tol
+                    and abs(poses[base]['gun'] - want_gun) <= tol):
+                span = [base]             # 같은 자세 안 — 그 자세 작업영역만 (transit_window(a, a))
+                self.get_logger().info(
+                    f'건 {now_gun:+.2f}° → {want_gun:+.2f}° — {pose_label(base)} 안 미세 조정 '
+                    f'(허용 ±{tol:.1f}°), 그 자세 작업영역만 검사')
         for p in span:
             bad = self._transit_block(base, p)
             if bad:

@@ -74,7 +74,7 @@ from enum import Enum
 import rclpy
 from geometry_msgs.msg import Point
 from rclpy.node import Node
-from std_msgs.msg import Empty, Float32, Int32, String
+from std_msgs.msg import Bool, Empty, Float32, Int32, String
 from rebar_base_interfaces.msg import SafetyState
 
 from .axis_config import (envelope_violation, load_envelope, load_pose_id,
@@ -134,6 +134,33 @@ class TyingSequence(Node):
         #   ⚠ 배근 높이가 바뀌면 이 값도 바뀐다. **자세마다 다를 수 있다** —
         #     공구 끝단 앞부분이 더 깊게 내려온다. 위 측정은 1번 자세뿐이다.
         #   ⚠ 긁는 증상이 보이면 **여기부터 올려라** (-5 로).
+        # ⚠ [2026-12-03] **복귀(z 없는 목표)는 자세가 같아도 z_safe 까지 올린다.** 기본 꺼짐.
+        #   같은 자세 복귀는 평행이동만이라 z_clear(-25) 면 된다고 보고 Z 를 안 올렸다 — 결속
+        #   뒤 Z 가 -20 에 남은 채 '복귀 완료' 가 되고, 다음이 주행이면 navigator 가
+        #   (drive_overlap_z_mm -3) "내려간 채 주행 안 한다" 로 미션을 중단했다 (실장비 13:3x).
+        #   다른 자세 복귀는 회전 때문에 z_safe 까지 올라가서 문제가 안 났다.
+        self.declare_parameter('park_lift_safe', False)
+        # [2026-12-03 리허설] yaw 가 자세 허용(±2°) 밖에 서면 PRECHECK ↔ Z_CLEAR 를 무한 반복했다
+        #   (건 -14.42°, 1번 자세에서 +2.20°). 원인 둘:
+        #   ① 자세 미확인이면 `_needs_z_clear` 는 z_safe(0) 를 요구하는데 `_do_z_clear` 는
+        #      z_rot(-20) 도착으로 끝냈다 → 다시 PRECHECK → 다시 Z_CLEAR …
+        #   ② Z 를 올려도 자세를 못 가리니 진행할 길이 없다.
+        #   켜면: ① 자세 미확인 Z 올림은 z_safe 까지, ② Z 가 올라간 뒤 가장 가까운 자세가
+        #   `unknown_pose_snap_deg` 안이면 그 자세로 **회전시켜** 되찾는다 (밖이면 거부).
+        self.declare_parameter('unknown_pose_recover', False)
+        self.declare_parameter('unknown_pose_snap_deg', 6.0)
+        # [2026-12-03 리허설 시간 분석] 결속 1점 = 트리거 1.25s + Z 브레이크 해제 대기 0.7s + 상승 1.3s.
+        #   `z_up_lead_sec` > 0 이면 결속건 원복이 끝나기 그만큼 **전에** Z 상승 목표를 보낸다 —
+        #   브레이크 해제 대기(~0.7s)가 원복과 겹쳐, 실제 상승은 원복이 끝날 무렵 시작한다.
+        #   ⚠ 해제 확인이 빨리 오면 원복 마지막 (lead − 0.2)초 동안 Z 가 이미 오를 수 있다.
+        self.declare_parameter('z_up_lead_sec', 0.0)
+        # `/tying/goal_lift_safe`(Bool) 가 목표 **전에** 오면 그 목표의 Z 상승을 z_rot(-20) 이 아니라
+        #   z_safe(0) 까지 한 번에 한다 — 자리의 마지막 점. 전에는 -20 에서 서서 브레이크를 잠갔다가
+        #   복귀가 오면 다시 풀어(0.7s) 0 까지 올라갔다 (자리마다 ~1.7s).
+        self.declare_parameter('lift_safe_hint', False)
+        # 대각 건각 미세 조정(fine_yaw) 중에 XY 를 같이 보낸다 (stage_node 가 회전 안전창 안으로
+        #   끼워 합친다). 전에는 건각이 끝난 뒤에야 XY 이동을 시작했다.
+        self.declare_parameter('fine_yaw_with_xy', False)
         self.declare_parameter('z_clear_mm', -25.0)  # [2026-11-18 RB441T 기본값] RB441T 끝이 611T 보다 24mm 높다 (-12 는 611T 값)
         # XY 가 목표에서 이만큼 안으로 들어오면 **Z 하강을 미리 시작**한다.
         # 건이 아직 결속깊이보다 한참 위에 있어 안전하고, 비스듬히 접근한다.
@@ -260,6 +287,17 @@ class TyingSequence(Node):
         # 건각 지정 (배근 대각). 자세보다 먼저 와도 되고, 목표보다는 먼저 와야 한다.
         self.create_subscription(Float32, '/tying/goal_gun',
                                  lambda m: setattr(self, 'asked_gun', float(m.data)), 10)
+        # ⚠ [2026-12-03 실측] 목표(/tying/goal)와 **다른 토픽**이라 도착 순서가 보장되지 않는다 —
+        #   목표보다 늦게 와서 리허설 내내 한 번도 안 먹었다. 그래서 받은 **시각**을 들고, Z 상승
+        #   시점에 "이 목표 접수 전후 1초 안에 온 값" 이면 쓴다 (`_z_up_target`).
+        self.create_subscription(Bool, '/tying/goal_lift_safe',
+                                 lambda m: setattr(self, '_lift_rx', (bool(m.data), time.time())), 10)
+        self._lift_rx = (False, 0.0)
+        self._goal_t = 0.0
+        self.asked_lift = False      # (옛 이름 — 쓰지 않는다)
+        self.lift_safe = False
+        self._lead_sent = False
+        self._fy_xy_sent = False
         self.create_subscription(Empty, '/tying/abort',
                                  lambda m: self._fail('중단 명령'), 10)
 
@@ -355,6 +393,9 @@ class TyingSequence(Node):
                 f'[{self.z_lo:.0f}, {self.z_hi:.0f}] 밖이다 — 모델 예측을 의심하라')
         self.goal = (float(msg.x), float(msg.y))
         self.goal_z = None if math.isnan(z) else z
+        self._goal_t = time.time()
+        self._lead_sent = False
+        self._fy_xy_sent = False
         self._z_sent = False
         self._xy_sent = False
         self.want_pose = None
@@ -477,6 +518,12 @@ class TyingSequence(Node):
             return self._enter(
                 Step.Z_CLEAR,
                 f"yaw 자세 미확인 — 먼저 Z 를 {self.z_safe:.0f}mm 로 올린다")
+        if cur is None and bool(self.get_parameter('unknown_pose_recover').value):
+            cur = self._nearest_pose()
+            if cur is not None:
+                self.get_logger().warning(
+                    f'yaw 자세 사이 ({(self.stage or {}).get("pose_detail")}) — '
+                    f'Z 올림 확인, {pose_label(cur)} 로 회전시켜 되찾는다')
         if cur is None:
             return self._reject(
                 f"yaw 자세를 못 가린다 — {(self.stage or {}).get('pose_detail')}. "
@@ -508,6 +555,16 @@ class TyingSequence(Node):
                                f'{why} — 회전·이동 전 Z 를 {self.z_safe:.0f}mm 로')
         return self._after_z_clear(why)
 
+    def _nearest_pose(self):
+        """건각에 가장 가까운 자세 — `unknown_pose_snap_deg` 안일 때만. (자세 사이 복구용)"""
+        g = self._gun()
+        if g is None or not self.pose_id:
+            return None
+        poses = self.pose_id['poses']
+        k = min(poses, key=lambda p: abs(poses[p]['gun'] - g))
+        lim = float(self.get_parameter('unknown_pose_snap_deg').value)
+        return k if abs(poses[k]['gun'] - g) <= lim else None
+
     def _needs_z_clear(self):
         """움직이기 전에 Z 를 올려야 하는가. **목표에 z 가 없어도 본다.**
 
@@ -527,6 +584,8 @@ class TyingSequence(Node):
         #   본다. `None != None` 이 False 라 예전 식은 이 경우 `z_clear` 를 골랐다.
         if self._pose() is None:
             need = self.z_safe
+        elif self.goal_z is None and bool(self.get_parameter('park_lift_safe').value):
+            need = self.z_safe                # 복귀 — 다음이 주행일 수 있다 (위 파라미터 주석)
         else:
             need = (self._z_hold() if (self.want_pose != self._pose() or self._fine_needed())
                     else self.z_clear)
@@ -564,6 +623,17 @@ class TyingSequence(Node):
         return self.want_gun is not None and (g is None or abs(g - self.want_gun) > self.yaw_tol)
 
     def _do_z_clear(self):
+        if self._z_before_pose and bool(self.get_parameter('unknown_pose_recover').value):
+            # 자세 미확인 — `_needs_z_clear` 와 같은 높이(z_safe)까지 (위 파라미터 주석 ①)
+            z = self._z()
+            if z is not None and z >= self.z_safe - self.z_tol:
+                return self._after_z_clear('Z 안전높이 확보')
+            if self._stage_busy():
+                return
+            if time.time() - self._sent > 1.0:
+                self._send_z(self.z_safe)
+                self.detail = f'yaw 자세 미확인 — Z 를 {self.z_safe:.0f}mm 로 올리는 중'
+            return
         if self._z_arrived(self._z_hold()):
             return self._after_z_clear('Z 안전높이 확보')
         # **벗어난 높이를 지나면 기다리지 않는다.** Z 는 계속 올라가고, 다음
@@ -757,6 +827,12 @@ class TyingSequence(Node):
             fix = self._regoal_for_gun(g)
             return self._enter(Step.MOVE_XY,
                                f'건각 {g:+.2f}° 도착 → 결속 지점으로{fix}')
+        if (self._yaw_turning() and not self._fy_xy_sent and self.goal is not None
+                and bool(self.get_parameter('fine_yaw_with_xy').value)):
+            # 건각이 돌기 시작한 뒤에 XY 를 보낸다 (먼저 가면 stage 가 이동 중 회전을 거부한다).
+            #   stage_node 가 회전 안전창으로 끼워 합치고, 나머지·건각 보정은 MOVE_XY 가 간다.
+            self._fy_xy_sent = True
+            self.goal_pub.publish(Point(x=self.goal[0], y=self.goal[1], z=NAN))
         if self._stage_busy() or self._yaw_turning():
             return
         if time.time() - self._sent > 1.5:
@@ -877,6 +953,13 @@ class TyingSequence(Node):
             self._fire_phase, self._fire_t = 3, now
             self.gun_pub.publish(Float32(data=-self.gun_speed))
             self.detail = f'결속건 원복 {self.gun_back:.1f}s'
+        elif (self._fire_phase == 3 and not self._lead_sent
+              and float(self.get_parameter('z_up_lead_sec').value) > 0
+              and now - self._fire_t >= self.gun_back + 0.2
+              - float(self.get_parameter('z_up_lead_sec').value)):
+            # 원복이 끝나기 전에 Z 상승을 보낸다 — 브레이크 해제 대기를 원복과 겹친다
+            self._lead_sent = True
+            self._send_z(self._z_up_target())
         elif self._fire_phase == 3 and now - self._fire_t >= self.gun_back:
             self._fire_phase, self._fire_t = 4, now
             self.gun_pub.publish(Float32(data=0.0))
@@ -898,8 +981,15 @@ class TyingSequence(Node):
             return self._finish(
                 f'x={x:.1f} y={y:.1f}mm z={z:.1f}mm (빠져나옴)')
         if time.time() - self._sent > 1.0:
-            self._send_z(self._z_hold())
-            self.detail = f'Z 를 {self._z_hold():.0f}mm 로 올리는 중'
+            self._send_z(self._z_up_target())
+            self.detail = f'Z 를 {self._z_up_target():.0f}mm 로 올리는 중'
+
+    def _z_up_target(self):
+        """결속 후 Z 상승 목표 — 자리의 마지막 점이면 z_safe 까지 (`lift_safe_hint`)."""
+        v, t = self._lift_rx
+        use = (v and bool(self.get_parameter('lift_safe_hint').value)
+               and abs(t - self._goal_t) < 1.0 and self.goal_z is not None)
+        return self.z_safe if use else self._z_hold()
 
     # ---- 발행 --------------------------------------------------------------
     def _publish(self):

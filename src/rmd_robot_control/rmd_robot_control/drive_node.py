@@ -86,6 +86,14 @@ class DriveNode(Node):
         #     heading_fix_per100_deg). 못 갚은 나머지는 버린다 — 다음 정지에서 다시 잰다.
         #   목표는 진행률에 비례해 늘린다 (끝에서 다 채운다). 시뮬(scripts/rebar_robot/run_autonomy.py
         #   --fix-mode steer --fix-per100 0.2) 정차 헤딩 평균 1.2° → 0.56°.
+        # ⚠ [2026-12-03 리허설] 명령을 보내는데 바퀴가 90초 동안 0mm — 타임아웃까지 서 있었다
+        #   (cmd_vel 이 position_control 에 안 닿음). `stall_retry_max` > 0 이면 `stall_check_sec`
+        #   동안 `stall_min_mm` 도 못 가면 정지 명령 → `stall_pause_sec` 쉼 → 다시 출발. 그 횟수를
+        #   넘기면 중단 (90초를 기다리지 않는다). 0 = 옛 동작.
+        self.declare_parameter('stall_retry_max', 0)
+        self.declare_parameter('stall_check_sec', 3.0)
+        self.declare_parameter('stall_min_mm', 2.0)
+        self.declare_parameter('stall_pause_sec', 1.0)
         self.declare_parameter('heading_fix_enable', False)
         self.declare_parameter('heading_fix_per100_deg', 0.2)
         self.declare_parameter('heading_fix_max_deg', 1.0)
@@ -191,6 +199,7 @@ class DriveNode(Node):
                 f"헤딩 보정 {use:+.2f}° (요청 {fix:+.2f}°, 상한 {cap:.2f}°) → 좌우차 목표 {self.drift_goal:+.1f}mm")
         self.moving = True
         self.t_start = self.t_lost = time.time()
+        self._prog, self._retries, self._pause_until = None, 0, None   # 정체 재시도 상태
         self.detail = f'주행 시작 {d:+.0f}mm'
         self._request('auto')
         self.get_logger().info(f"주행 시작 — {d:+.0f}mm")
@@ -276,6 +285,43 @@ class DriveNode(Node):
         # 요청 형식은 "<노드이름> <무엇>" 이다 (중재기가 소유자를 기록한다)
         self.mode_pub.publish(String(data=f"drive_node {what}"))
 
+    def _stall_guard(self):
+        """바퀴가 안 움직이면 정지 → 쉼 → 재출발 (`stall_retry_max`). True 면 이번 tick 은 끝."""
+        g = self.get_parameter
+        mx = int(g('stall_retry_max').value)
+        if mx <= 0:
+            return False
+        now = time.time()
+        m = self._moved() or 0.0
+        pu = getattr(self, '_pause_until', None)
+        if pu is not None:
+            if now < pu:
+                self.cmd_pub.publish(Twist())
+                return True
+            self._pause_until = None
+            self._prog = None
+        pr = getattr(self, '_prog', None)
+        if pr is None or abs(m - pr[1]) >= float(g('stall_min_mm').value):
+            self._prog = (now, m)
+            return False
+        if now - pr[0] <= float(g('stall_check_sec').value):
+            return False
+        n = getattr(self, '_retries', 0)
+        if n >= mx:
+            self.rejects += 1
+            self._stop(f"정체 — 재시도 {n}회 뒤에도 바퀴가 안 움직인다 "
+                       f"({g('stall_check_sec').value:.0f}초에 {abs(m - pr[1]):.1f}mm)")
+            return True
+        self._retries = n + 1
+        self.get_logger().warning(
+            f"주행 정체 — {g('stall_check_sec').value:.0f}초 동안 {abs(m - pr[1]):.1f}mm. "
+            f"정지 후 다시 출발 ({self._retries}/{mx})")
+        for _ in range(3):
+            self.cmd_pub.publish(Twist())
+        self._pause_until = now + float(g('stall_pause_sec').value)
+        self.detail = f'정체 — 재출발 대기 ({self._retries}/{mx})'
+        return True
+
     def _granted(self):
         # 중재기가 없으면(모드를 못 받으면) 막지 않는다 — stage_node 와 같다
         return self.mode is None or self.mode == 'auto'
@@ -317,6 +363,7 @@ class DriveNode(Node):
         #   되찾는데도 "시작 뒤 grant_wait 지났다" 로 즉시 중단됐다
         #   (2026-10-04 복귀 중 주행을 겹치자 374mm 남기고 죽었다).
         if not self._granted():
+            self._prog = None
             self._request('auto')
             if time.time() - self.t_lost < self.grant_wait:
                 self.cmd_pub.publish(Twist())
@@ -348,6 +395,7 @@ class DriveNode(Node):
         #   90초 타임아웃까지 기다렸다 (작은 테스트베드에서 deck_edge 전·후진 차단, 3회).
         blk = self._dir_blocked(left)
         if blk:
+            self._prog = None
             self.cmd_pub.publish(Twist())
             if getattr(self, '_blk_t', None) is None:
                 self._blk_t = time.time()
@@ -357,6 +405,8 @@ class DriveNode(Node):
             self.detail = f'막힘 대기 — {blk}'
             return
         self._blk_t = None
+        if self._stall_guard():
+            return
         v = self.speed if abs(left) > self.approach else self.creep
         v = math.copysign(v, left)
         # 직진 유지 — 많이 간 쪽을 늦춘다.

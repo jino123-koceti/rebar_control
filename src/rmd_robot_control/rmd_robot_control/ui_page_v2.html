@@ -1,0 +1,667 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>철근결속 로봇</title>
+<!--
+  태블릿 UI v2 (2026-12-03). ui_bridge 가 GET /v2 로 서비스한다.
+  설계: ~/ros2_ws/docs/UI_API_v2_20261203.md, 모의 시험판: claude.ai artifact (rebar_ui_test)
+  ⚠ 현장은 인터넷이 없다 — 외부 폰트·라이브러리를 쓰지 않는다.
+  ⚠ UI 정지는 보조 수단이다. 1차 정지는 리모콘 비상정지.
+-->
+<style>
+:root{
+  --bg:#101317;--panel:#181D23;--panel2:#1F252D;--line:#2C343E;--ink:#E8EDF2;--ink2:#AEB9C4;--ink3:#7D8995;
+  --accent:#4DA3FF;--accentBg:#17304A;--ok:#3CCB7F;--okBg:#14301F;--warn:#F2A93B;--warnBg:#3A2A12;--bad:#FF6B63;--badBg:#3A1A1A;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}   /* .cols{display:grid} 가 hidden 을 덮어써 탭이 안 바뀌던 것 (2026-12-03) */
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink)}
+body{font-family:'Noto Sans KR','Noto Sans CJK KR','Malgun Gothic',system-ui,sans-serif;font-size:15px;display:flex;flex-direction:column;
+  padding:10px max(14px,env(safe-area-inset-right)) 10px max(14px,env(safe-area-inset-left));overflow:hidden}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;border-radius:9px;border:1px solid var(--line);background:var(--panel2);padding:0 14px;min-height:44px}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.pri{background:#2F7DD8;border-color:#2F7DD8;color:#fff;font-weight:700}
+button.danger{background:#C0322B;border-color:var(--bad);color:#fff;font-weight:700}
+button.ghostbad{background:var(--badBg);border-color:var(--bad);color:#FF9A95;font-weight:700}
+button.on{border:2px solid var(--accent);background:var(--accentBg);color:#fff}
+button.arm{background:var(--warnBg);border:2px solid var(--warn);color:#FFE1B0;font-weight:700}
+input[type=number],input[type=text],select{background:var(--panel2);border:1px solid var(--line);border-radius:7px;padding:6px 8px;min-height:40px;width:100%}
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent)}
+.mono{font-family:ui-monospace,'DejaVu Sans Mono',monospace;font-variant-numeric:tabular-nums}
+h2{font-size:16px;margin:0}.muted{color:var(--ink3)}.small{font-size:13px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.brand{font-weight:700;font-size:18px;margin-right:4px}
+.chip{padding:4px 10px;border-radius:999px;font-size:13px;background:var(--okBg);color:#7FE0A6;white-space:nowrap}
+.chip.warn{background:var(--warnBg);color:#FFC66B;font-weight:700}.chip.bad{background:var(--badBg);color:#FF9A95;font-weight:700}.chip.info{background:var(--accentBg);color:#A9D4FF}
+.grow{flex:1}
+nav{display:flex;gap:2px;overflow-x:auto;border-bottom:1px solid var(--line);margin-top:6px;flex:none}
+nav button{border:none;border-radius:9px 9px 0 0;background:transparent;color:var(--ink2);white-space:nowrap}
+nav button[aria-selected=true]{background:var(--panel);color:#fff;font-weight:700;box-shadow:inset 0 -3px 0 var(--accent)}
+#banner{margin-top:8px}
+#views{flex:1;min-height:0;overflow:auto;margin-top:10px}
+.cols{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:12px}
+@media (min-width:900px){#views{overflow:hidden}#views>section{height:100%}.cols{height:100%}.cols>*{overflow:auto;min-height:0}}
+@media (max-width:899px){.cols{grid-template-columns:minmax(0,1fr)}}
+.stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+.card{background:var(--panel);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.act{padding:10px 12px;border-radius:10px;background:var(--panel2);line-height:1.5}
+.act.warn{background:var(--warnBg);color:#FFE1B0}.act.bad{background:var(--badBg);color:#FFC9C6}.act.ok{background:var(--okBg);color:#C9F2D9}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:14px;margin:0}.kv dt{color:var(--ink3)}.kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.seg{display:flex;gap:4px;flex-wrap:wrap}.seg button{flex:1;min-height:40px;padding:0 8px;font-size:14px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--ink3);font-weight:500}
+.tbl{overflow:auto;max-height:340px}
+td button{min-height:34px;padding:0 8px;font-size:12px}
+.steps{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px}
+.steps li{padding:5px 8px;border-radius:7px;font-size:14px}.steps li.cur{background:var(--warnBg);color:#FFE1B0;font-weight:700}.steps li.done{color:var(--ink3)}.steps li.fail{background:var(--badBg);color:#FFC9C6}
+.big{min-height:60px;font-size:18px}
+.bigbtns{display:grid;grid-template-columns:1fr 1fr;gap:8px}.bigbtns .full{grid-column:1/-1}
+.img{width:100%;border-radius:10px;background:#0C0F13;min-height:120px;display:block;object-fit:contain}
+.imgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
+figure{margin:0}figcaption{font-size:12px;color:var(--ink3);margin-top:3px}
+pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px;background:#0C0F13;border-radius:8px;padding:8px;max-height:260px;overflow:auto}
+.log{font-family:ui-monospace,monospace;font-size:12px;line-height:1.5;max-height:200px;overflow:auto;background:#0C0F13;border-radius:8px;padding:8px}
+.log .err{color:#FF9A95}.log .ok{color:#7FE0A6}
+.nodes{display:grid;grid-template-columns:minmax(0,1.3fr) auto auto;gap:3px 10px;font-size:13px}
+.st-ok{color:#7FE0A6}.st-busy{color:#A9D4FF}.st-warn{color:#FFC66B}.st-bad{color:#FF9A95}
+canvas{display:block;width:100%;border-radius:10px;background:#0C0F13;touch-action:none}
+#toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));max-width:min(680px,92vw);padding:12px 16px;border-radius:10px;font-weight:700;z-index:9;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+@media (pointer:coarse){button{min-height:48px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">철근결속 로봇</div>
+  <span id="cConn" class="chip">연결 중</span>
+  <span id="cAuth" class="chip">권한</span>
+  <span id="cSafe" class="chip">안전</span>
+  <span id="cHome" class="chip">호밍</span>
+  <span id="cPhase" class="chip info">대기</span>
+  <span id="cBag" class="chip bad" hidden></span>
+  <button id="bSave" style="min-height:36px;font-size:13px;padding:0 10px" aria-pressed="false">데이터 절약 꺼짐</button>
+  <div class="grow"></div>
+  <button id="bStopTop" class="danger" style="min-height:48px">정지 요청</button>
+</header>
+<nav role="tablist" aria-label="화면">
+  <button role="tab" data-tab="main" aria-selected="true">작업</button>
+  <button role="tab" data-tab="detect">검출 확인</button>
+  <button role="tab" data-tab="wp">웨이포인트</button>
+  <button role="tab" data-tab="area">작업영역</button>
+  <button role="tab" data-tab="mon">모니터링</button>
+  <button role="tab" data-tab="home">호밍·수동</button>
+  <button role="tab" data-tab="report">리포트</button>
+</nav>
+<div id="banner" class="act warn" hidden></div>
+<div id="views">
+
+<!-- 작업 -->
+<section data-view="main" class="cols">
+  <div class="stack">
+    <div class="card">
+      <div class="row"><h2>작업도</h2><span class="muted small" id="mapSub"></span><div class="grow"></div>
+        <div class="seg" style="flex:0 0 auto"><button data-mv="path" class="on" style="min-height:34px">경로</button><button data-mv="auto" style="min-height:34px">자율 지도</button></div></div>
+      <canvas id="mapCv" aria-label="위에서 본 작업도"></canvas>
+      <div class="small muted" id="mapLegend"></div>
+    </div>
+    <div class="card">
+      <h2>작업 방식</h2>
+      <div class="seg" id="modeSeg"><button data-mode="demo" class="on">시연 · 경로</button><button data-mode="fence">현장 · 작업영역</button><button data-mode="vision">현장 · 비전 자율</button></div>
+      <div id="demoOpts" class="stack" style="gap:8px">
+        <label class="small">경로<select id="pathSel"></select></label>
+        <div class="row small"><label class="row"><input type="checkbox" id="optRepeat">끝나면 반복</label></div>
+      </div>
+      <div id="autoInfo" class="act small" hidden></div>
+      <div class="row small"><label class="row"><input type="checkbox" id="optConfirm">자리마다 검출 확인 후 결속 (점검용)</label></div>
+    </div>
+    <div class="card">
+      <div class="row"><h2>단계</h2><span class="muted small" id="stepSub"></span></div>
+      <ol class="steps" id="steps"></ol>
+    </div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <div id="activity" class="act">상태를 받는 중…</div>
+      <dl class="kv mono"><dt>미션</dt><dd id="kMission">–</dd><dt>결속</dt><dd id="kPlan">–</dd><dt>주행</dt><dd id="kDrive">–</dd></dl>
+      <div class="bigbtns">
+        <button id="bStart" class="pri full big">작업 시작</button>
+        <button id="bResume" class="full" hidden>이어서 시작</button>
+        <button id="bStopAfter">이 단계 끝나고 정지</button>
+        <button id="bStop" class="ghostbad">즉시 정지</button>
+      </div>
+      <div class="small muted">UI 정지는 보조 수단입니다. 가장 빠른 정지는 리모콘 비상정지.</div>
+    </div>
+    <div class="card"><h2>최근 명령</h2><div class="log" id="log"></div></div>
+  </div>
+</section>
+
+<!-- 검출 확인 -->
+<section data-view="detect" class="cols" hidden>
+  <div class="card">
+    <div class="row"><h2>작업 카메라 검출</h2><span class="muted small" id="detSub"></span></div>
+    <img id="detImg" class="img" alt="최근 검출 영상">
+    <div class="small muted" id="detImgNote">/rebar/detection_image — 검출할 때만 갱신됩니다.</div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <div id="confirmMsg" class="act">검출 확인을 켜면 자리마다 여기서 승인합니다.</div>
+      <div class="bigbtns">
+        <button id="bExec" class="pri full big" disabled>이대로 결속</button>
+        <button id="bRedetect" disabled>다시 검출</button>
+        <button id="bSkip" disabled>이 자리 건너뛰기</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>계획된 점</h2>
+      <div class="tbl"><table><thead><tr><th>검출#</th><th>자세</th><th>스테이지 mm</th><th>상태</th><th></th></tr></thead><tbody id="ptRows"></tbody></table></div>
+      <h2>빠진 검출</h2>
+      <div class="small muted">영상에서 회색 원 = 빠진 검출, 빨간 점 = 결속 계획.</div>
+      <div class="tbl" style="max-height:none"><table><thead><tr><th>검출#</th><th>이유</th><th>카메라 mm</th></tr></thead><tbody id="rejRows"></tbody></table></div>
+    </div>
+  </div>
+</section>
+
+<!-- 웨이포인트 -->
+<section data-view="wp" class="cols" hidden>
+  <div class="card">
+    <div class="row"><h2>경로 편집</h2><span class="muted small">x = 전진(오른쪽), y = 좌측(위). 빈 곳을 누르면 추가 — 대각선은 자동으로 축에 맞춥니다</span></div>
+    <canvas id="wpCv" width="900" height="560" aria-label="웨이포인트 편집"></canvas>
+    <div class="small muted">격자 100 mm. 횡이동은 <span id="mmTurn">50</span> mm 단위만 됩니다 (조향 없음).</div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <h2>템플릿</h2>
+      <div class="seg" id="tplSeg"><button data-tpl="rect" class="on">ㅁ 사각</button><button data-tpl="line">직선 왕복</button></div>
+      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px" class="small">
+        <label>전진 (mm)<input type="number" id="tW" value="1200" step="50" min="100"></label>
+        <label>횡 (mm, +좌 −우)<input type="number" id="tH" value="300" step="50"></label>
+        <label>결속 간격 (mm)<input type="number" id="tS" value="300" step="50" min="100"></label>
+      </div>
+      <button id="bTpl">템플릿으로 만들기</button>
+    </div>
+    <div class="card">
+      <div class="row"><h2>웨이포인트</h2><span class="muted small" id="wpCount"></span><div class="grow"></div><button id="bWpClear" style="min-height:36px">지우기</button></div>
+      <div class="tbl"><table><thead><tr><th>#</th><th>x, y (mm)</th><th>결속</th><th></th></tr></thead><tbody id="wpRows"></tbody></table></div>
+      <div class="small muted">변환된 단계</div><pre id="wpSteps" class="mono"></pre>
+      <label class="small">이름<input type="text" id="wpName" value="시연_ㅁ" maxlength="40"></label>
+      <button id="bWpSave" class="pri">저장 · 이 경로 선택</button>
+    </div>
+  </div>
+</section>
+
+<!-- 작업영역 -->
+<section data-view="area" class="cols" hidden>
+  <div class="stack">
+    <div class="card">
+      <h2>코너 티칭</h2>
+      <div class="small muted">리모콘 S19 로 모서리까지 몰고 가서 <b>S20 으로 바꾼 뒤</b> "현재 위치 기록". 2점 이상 모이면 "확정".</div>
+      <div class="bigbtns">
+        <button id="bCorner" class="pri full big">현재 위치 기록</button>
+        <button id="bAreaDone">확정 · 저장</button><button id="bAreaClear" class="ghostbad">작업영역 해제</button>
+        <button id="bAreaReload">파일에서 다시 읽기</button><button id="bAreaShow">로그에 출력</button>
+      </div>
+      <div class="act warn small">불러온 작업영역은 <b>옛 세션 누적 포즈 기준</b>입니다. 재호밍했거나 손으로 옮긴 뒤에는 해제하고 다시 티칭하세요.</div>
+    </div>
+    <div class="card">
+      <h2>비컨으로 자동 인식</h2>
+      <canvas id="bcCv" aria-label="고정 비컨과 장비 위치 (비컨 맵 좌표)"></canvas>
+      <div class="tbl" style="max-height:none"><table><thead><tr><th>비컨</th><th>x, y, z (m)</th><th>수신</th></tr></thead><tbody id="bcRows"></tbody></table></div>
+      <dl class="kv mono small" id="mmKv"></dl>
+      <div class="act small">지금은 <b>비컨 맵 좌표</b> 그대로 보여 줍니다 (대시보드와 같은 좌표). 작업 좌표로 맞추는 자동 정렬은 다음 단계 — 좌우 반전·레버암 보정 뒤 켭니다.</div>
+    </div>
+  </div>
+  <div class="stack">
+    <div class="card"><h2>작업영역 상태</h2><pre id="waJson" class="mono">–</pre></div>
+    <div class="card"><h2>자율 주행 상태</h2><pre id="auJson" class="mono">–</pre></div>
+    <div class="card">
+      <h2>주행 조그</h2>
+      <div class="seg"><button data-dj="-100">후진 100</button><button data-dj="-50">후진 50</button><button data-dj="50">전진 50</button><button data-dj="100">전진 100</button></div>
+      <div class="seg"><button data-lj="1">좌측 1회전</button><button data-lj="-1">우측 1회전</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- 모니터링 -->
+<section data-view="mon" class="cols" hidden>
+  <div class="stack">
+    <div class="card"><div class="row"><h2>카메라</h2><span class="muted small" id="camSub"></span></div>
+      <figure><img id="camBig" class="img" alt="선택한 카메라"><figcaption id="camBigCap">아래에서 카메라를 고르세요</figcaption></figure>
+      <div class="imgs" id="camGrid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))"></div>
+      <div class="small muted">보고 있는 카메라만 받습니다 (안 보면 10초 뒤 끊김). 첫 화면은 1~2초 걸립니다.</div></div>
+    <div class="card"><h2>안전</h2><dl class="kv mono small" id="safeKv"></dl>
+      <div class="small muted">데크 끝 차단 켜기/끄기는 호밍·수동 탭에 있습니다.</div></div>
+  </div>
+  <div class="stack">
+    <div class="card"><h2>상태 토픽</h2><div class="nodes" id="nodes"></div><div class="small muted">마지막 수신이 3초 넘으면 노란색, 없으면 빨간색. 값만 보면 "멈춘 노드" 와 "끊긴 통신" 이 같아 보입니다.</div></div>
+    <div class="card"><div class="row mono small" id="sys" style="justify-content:space-between"></div></div>
+    <div class="card">
+      <div class="row"><h2>rosbag 기록</h2><span id="bagState" class="small"></span></div>
+      <div class="seg" id="presetSeg"><button data-preset="state" class="on">상태만</button><button data-preset="work">+작업 카메라</button><button data-preset="all">전체</button><button data-preset="raw">원본 (5분)</button></div>
+      <div class="small muted" id="presetNote">상태 토픽만. 분당 약 2 MB.</div>
+      <button id="bBag" class="pri">기록 시작</button>
+      <div class="small muted" id="bagInfo"></div>
+      <ul id="bagList" class="mono small" style="margin:0;padding-left:18px;color:var(--ink2)"></ul>
+    </div>
+  </div>
+</section>
+
+<!-- 호밍·수동 -->
+<section data-view="home" class="cols" hidden>
+  <div class="stack">
+    <div class="card">
+      <h2>호밍</h2>
+      <div id="homeAct" class="act">–</div>
+      <dl class="kv mono small" id="homeKv"></dl>
+      <button id="bHome" class="pri big">전체 호밍</button>
+      <div class="small muted">총 방향은 카메라가 자동으로 가립니다. 1번·4번 자세를 못 가려 호밍이 멈췄을 때만 아래에서 실제 자세를 고르세요.</div>
+      <div class="seg"><button data-decl="1">지금 1번 자세 (건 −16.8°)</button><button data-decl="4">지금 4번 자세 (건 +15.2°)</button></div>
+    </div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <div class="row"><h2>스테이지 수동</h2><span id="manLock" class="small"></span></div>
+      <dl class="kv mono" id="stageKv"></dl>
+      <div class="seg" id="jogBtns"></div>
+      <div class="small muted" id="stageDetail"></div>
+    </div>
+    <div class="card">
+      <h2>결속 총</h2>
+      <div class="row"><button id="bGunOff">총 끄기</button><button id="bGunOn">총 켜기</button><span id="gunState" class="small muted">마지막 설정: 모름</span></div>
+      <div class="small muted">켜기는 두 번 눌러야 합니다. 노드가 다시 뜨면 기본값으로 돌아가니 재시작 뒤에는 꼭 확인하세요.</div>
+    </div>
+    <div class="card">
+      <div class="row"><h2>데크 끝 판정 · 주행 카메라</h2><span id="deckState" class="small"></span></div>
+      <div class="row"><button id="bDeckOn" class="pri">켜기 (현장)</button><button id="bDeckOff">끄기 (시연)</button><span class="small muted mono" id="zedLoad"></span></div>
+      <div class="small">주행 카메라(ZED 전·후방): <span id="zedState"></span></div>
+      <div class="small muted">끄면 데크 끝에서 주행을 막지 않고, 판정에 쓰는 주행 카메라(ZED)도 같이 꺼져 CPU 가 크게 줄어듭니다 (판정이 7코어를 씀). 테스트베드 시연에서만 끄세요. 켜면 카메라가 뜨는 30초~1분 동안 '입력 두절' 로 주행이 멈춰 있다가 풀립니다. 끄기는 두 번 눌러야 하고, 미션 중에는 끌 수 없습니다. 설정은 재시작해도 유지됩니다.</div>
+    </div>
+  </div>
+</section>
+
+<!-- 리포트 -->
+<section data-view="report" class="cols" hidden>
+  <div class="stack">
+    <div class="card"><div class="row"><h2>미션 기록</h2><div class="grow"></div><button id="bRepReload" style="min-height:36px">새로고침</button></div>
+      <div class="tbl" style="max-height:200px"><table><thead><tr><th>미션</th><th>끝난 시각</th><th>코너</th></tr></thead><tbody id="repRows"></tbody></table></div></div>
+    <div class="card"><div class="row"><h2>배근도</h2><span class="muted small" id="repMapSub"></span></div><canvas id="repCv" aria-label="미션 배근도"></canvas>
+      <div class="small muted">자리마다 검출한 교차점을 경로 위에 찍은 것 (결속 후 사진이 있는 자리만 결과 색).</div></div>
+    <div class="card"><div class="row"><h2>자리별 사진</h2><span class="muted small">결속 전(검출) · 결속 후</span></div><div class="stack" id="corners"></div></div>
+  </div>
+  <div class="stack">
+    <div class="card"><h2>배근 요약</h2>
+      <div class="row small" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
+        <label>설계 가로근 간격 (mm)<input type="number" id="nomX" placeholder="예 200" step="10"></label>
+        <label>설계 세로 간격 (mm)<input type="number" id="nomY" placeholder="예 200" step="10"></label>
+        <label>허용오차 ± (mm)<input type="number" id="nomTol" value="20" step="5"></label>
+      </div>
+      <div id="repStats" class="small">–</div>
+      <div class="small muted">간격은 자리 안에서 잰 값(캘리 평면 mm)을 모은 것입니다. 개수·줄 수는 여러 자리를 합친 것이라 주행 정확도만큼 오차가 있습니다. 하부근 후보(깊이 밖)·신뢰도 낮은 점은 뺐습니다.</div></div>
+    <div class="card"><h2>점별 결과 (마지막 자리)</h2><div class="tbl"><table><thead><tr><th>검출#</th><th>자세</th><th>상태</th></tr></thead><tbody id="repPts"></tbody></table></div></div>
+    <div class="card"><h2>이벤트 (마지막 100)</h2><div class="log" id="repEv" style="max-height:320px"></div></div>
+  </div>
+</section>
+</div>
+<div id="toast" hidden></div>
+
+<script>
+(()=>{
+'use strict';
+const $=id=>document.getElementById(id);
+const Q=new URLSearchParams(location.search);
+const HOST=Q.get('host')||'';                 // 개발용: ?host=http://192.168.0.16:8080
+const CID=(()=>{try{let c=localStorage.getItem('rebar_cid');if(!c){c='tab-'+Math.random().toString(36).slice(2,8);localStorage.setItem('rebar_cid',c);}return c;}catch(e){return 'tab-'+Math.random().toString(36).slice(2,8);}})();
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let S=null, lastOk=0, tab='main', mode='demo', paths=null, MM_TURN=50;
+
+/* ---------- 통신 ---------- */
+let toastT=0;
+function toast(m,lv){const t=$('toast');t.textContent=m;t.hidden=false;t.style.background=lv==='bad'?'#3A1A1A':lv==='ok'?'#14301F':'#3A2A12';t.style.color=lv==='bad'?'#FFC9C6':lv==='ok'?'#C9F2D9':'#FFE1B0';clearTimeout(toastT);toastT=setTimeout(()=>t.hidden=true,lv==='bad'?6000:3000);}
+function log(m,cls){const d=document.createElement('div');d.className=cls||'';d.textContent=new Date().toTimeString().slice(0,8)+'  '+m;const L=$('log');L.prepend(d);while(L.childNodes.length>60)L.lastChild.remove();}
+async function cmd(path,body,okMsg){
+  try{
+    const r=await fetch(HOST+'/cmd/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Client-Id':CID},body:body?JSON.stringify(body):undefined});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok){log(`${path} → ${r.status} ${j.reason||''}`,'err');toast(j.reason||`거절됨 (HTTP ${r.status})`,'bad');return false;}
+    log(`${path} ${body?JSON.stringify(body):''} → ok`,'ok');if(okMsg)toast(okMsg,'ok');poll();return true;
+  }catch(e){log(`${path} → 전송 실패`,'err');toast('장비에 닿지 않습니다 — 와이파이를 확인하세요','bad');return false;}
+}
+async function getJ(p){const r=await fetch(HOST+p,{cache:'no-store'});if(!r.ok)throw new Error((await r.json().catch(()=>({}))).reason||r.status);return r.json();}
+async function poll(){
+  try{S=await getJ('/state?client='+encodeURIComponent(CID));lastOk=Date.now();render();}
+  catch(e){renderConn();}
+}
+/* ---------- 데이터 절약 (LTE 원격) ----------
+   · 화면이 안 보이면(탭 뒤·화면 꺼짐) 아무것도 받지 않는다
+   · 절약 모드: 상태 2초, 큰 화면 1장/초, 썸네일·검출 영상은 누를 때만
+   · 장비 LAN 밖에서 열면 절약 모드로 시작한다 (/state.remote_client) */
+let saveMode=false,saveAuto=true;
+try{const v=localStorage.getItem('rebar_save');if(v!==null){saveMode=v==='1';saveAuto=false;}}catch(e){}
+function setSave(on,manual){saveMode=on;if(manual){saveAuto=false;try{localStorage.setItem('rebar_save',on?'1':'0');}catch(e){}}
+  const b=$('bSave');b.textContent=on?'데이터 절약 켜짐':'데이터 절약 꺼짐';b.classList.toggle('on',on);b.setAttribute('aria-pressed',on);}
+$('bSave').onclick=()=>setSave(!saveMode,true);setSave(saveMode,false);
+const visible=()=>!document.hidden;
+(function loop(){if(visible())poll();setTimeout(loop,saveMode?2000:600);})();
+document.addEventListener('visibilitychange',()=>{if(visible())poll();});
+setInterval(renderConn,1000);
+
+/* ---------- 공통 ---------- */
+function chip(el,txt,cls){el.textContent=txt;el.className='chip'+(cls?' '+cls:'');}
+const can=()=>!!(S&&S.authority&&S.authority.ui_can_command);
+function renderConn(){
+  const age=(Date.now()-lastOk)/1000;
+  if(!lastOk||age>3){chip($('cConn'),lastOk?`연결 끊김 ${age.toFixed(0)}s`:'연결 안 됨','bad');$('banner').hidden=false;$('banner').className='act bad';$('banner').textContent='장비 응답이 없습니다 — 화면은 마지막 상태입니다. 명령이 가지 않습니다.';}
+  else chip($('cConn'),'연결','');
+}
+function render(){
+  if(!S)return;renderConn();
+  if(saveAuto&&S.remote_client!=null){saveAuto=false;if(S.remote_client){setSave(true,false);toast('원격 접속 — 데이터 절약 모드로 시작합니다 (오른쪽 위에서 끌 수 있음)','ok');}}
+  const a=S.authority||{};
+  chip($('cAuth'),a.remote==='auto'?'리모콘 S20 · UI 조작':a.remote==='manual'?'리모콘 S19 · 모니터링만':'리모콘 없음/중립',a.ui_can_command?'':'warn');
+  if((Date.now()-lastOk)/1000<=3){
+    const msgs=[];if(!a.ui_can_command&&a.reason)msgs.push(a.reason+'. 정지·기록·보기만 됩니다.');
+    if(S.v2_cmds===false)msgs.push('UI v2 명령이 꺼져 있습니다 (ui_v2.yaml 의 v2_cmds) — 기본 기능만 됩니다.');
+    if(S.deck_edge_enabled===false)msgs.push('⚠ 데크 끝 차단 꺼짐 (시연 모드) — 데크 끝에서 멈추지 않습니다. 현장에서는 켜세요.');
+    if(a.lock&&!a.lock.mine)msgs.push(`다른 화면(${a.lock.client})이 조작 중입니다.`);
+    $('banner').hidden=!msgs.length;$('banner').className='act warn';$('banner').textContent=msgs.join(' ');
+    if(S.deck_edge_enabled===false){const b=document.createElement('button');b.textContent='데크 끝 차단 켜기';b.className='pri';b.style.cssText='margin-left:10px;min-height:36px';b.onclick=()=>cmd('deck_edge',{on:true},'데크 끝 판정을 켰습니다 — 주행 카메라가 뜨는 동안 잠시 멈춰 있습니다');$('banner').appendChild(b);}
+  }
+  const sf=S.safety||{};const es=S.estop||sf.stop_switch||sf.inputs_stale;
+  chip($('cSafe'),S.estop?'비상정지':sf.stop_switch?'STOP 스위치':sf.inputs_stale?'안전 입력 두절':S.estop===null?'안전 모름':'안전 정상',es?'bad':S.estop===null?'warn':'');
+  const homed=((S.stage||{}).homed||[]).length;chip($('cHome'),homed===4?'호밍 완료':`호밍 ${homed}/4`,homed===4?'':'warn');
+  const m=S.mission||{},ph=m.phase||'idle';
+  const PH={idle:'대기',run:'미션 중',paused:'단계 후 멈춤',done:'완료',failed:'중단/실패'};
+  chip($('cPhase'),(PH[ph]||ph)+(ph==='run'&&m.total?` ${(m.current??0)+1}/${m.total}`:''),ph==='failed'?'bad':ph==='paused'?'warn':'info');
+  const b=S.rosbag||{};$('cBag').hidden=!b.on;if(b.on)$('cBag').textContent=`● 기록 ${Math.floor(b.sec/60)}:${String(b.sec%60).padStart(2,'0')} · ${b.mb}MB`;
+{
+  const de=S.deck_edge_enabled;$('deckState').innerHTML=de===true?'<span class="st-ok">켜짐 (현장)</span>':de===false?'<span class="st-warn">꺼짐 (시연)</span>':'<span class="muted">모름</span>';
+  $('bDeckOn').disabled=de===true&&S.zed_running!==false;$('bDeckOff').disabled=de===false&&S.zed_running!==true;   // 판정과 카메라가 어긋나 있으면 맞출 수 있게
+  const zr=S.zed_running;$('zedState').innerHTML=zr===true?'<span class="st-ok">켜짐</span>':zr===false?'<span class="muted">꺼짐</span>':'<span class="muted">모름</span>';
+$('zedLoad').textContent=S.system&&S.system.cpu!=null?`CPU ${S.system.cpu}% · GPU ${S.system.gpu??'–'}% · ${S.system.temp_c??'–'}°C`:'';
+  if(!deckArm){$('bDeckOff').textContent='끄기 (시연)';$('bDeckOff').className='';}
+}
+  ({main:rMain,detect:rDetect,wp:rWp,area:rArea,mon:rMon,home:rHome,report:()=>{}})[tab]();
+}
+
+/* ---------- 탭 ---------- */
+document.querySelectorAll('[role=tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;document.querySelectorAll('[role=tab]').forEach(x=>x.setAttribute('aria-selected',x===b));
+  document.querySelectorAll('[data-view]').forEach(v=>v.hidden=v.dataset.view!==tab);
+  if(tab==='report')loadMissions();if(tab==='mon')loadBags();if(tab==='main'||tab==='wp')loadPaths();if(tab==='wp')drawWp();render();});
+$('bStopTop').onclick=$('bStop').onclick=()=>cmd('stop',null,'정지 명령을 보냈습니다');
+
+/* ---------- 작업 ---------- */
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll('[data-mode]').forEach(x=>x.classList.toggle('on',x===b));rMain();});
+async function loadPaths(){try{paths=await getJ('/paths');}catch(e){paths=null;}fillPaths();}
+function fillPaths(){
+  const sel=$('pathSel'),cur=(S&&S.mission&&S.mission.path_file)||(paths&&paths.current)||'';
+  const opts=[];((paths&&paths.named)||(S&&S.mission&&S.mission.path_choices)||[]).forEach(n=>opts.push({v:'named:'+n,t:`${n} (기본)`}));
+  ((paths&&paths.paths)||[]).forEach(p=>opts.push({v:'ui:'+p.name,t:`${p.name} (UI 저장)`,f:p.file}));
+  sel.innerHTML=opts.map(o=>`<option value="${esc(o.v)}" ${o.f&&o.f===cur?'selected':''}>${esc(o.t)}</option>`).join('')||'<option>경로 없음</option>';
+  const nm=S&&S.mission&&S.mission.path_name;if(nm)sel.value='named:'+nm;
+}
+$('pathSel').onchange=e=>{const v=e.target.value;if(v.startsWith('named:'))cmd('path/'+v.slice(6),null,'경로를 바꿨습니다');else if(v.startsWith('ui:'))cmd('path/select',{name:v.slice(3)},'경로를 바꿨습니다');};
+$('optRepeat').onchange=e=>cmd('repeat/'+(e.target.checked?'on':'off'));
+$('optConfirm').onchange=e=>cmd('confirm_mode',{on:e.target.checked},e.target.checked?'다음 자리부터 검출 확인을 기다립니다':'검출 확인을 껐습니다 — 다음 자리부터 자동 결속');
+$('bStart').onclick=()=>cmd('mission',{mode},'작업을 시작했습니다');
+$('bResume').onclick=()=>cmd('resume',null,'이어서 시작합니다');
+$('bStopAfter').onclick=()=>cmd('stop_after',{on:!(S&&S.mission&&S.mission.stop_after)});
+function rMain(){
+  if(!S)return;
+  if(Date.now()-mapT>(saveMode?5000:2000)&&visible()){mapT=Date.now();loadMap();}const m=S.mission||{},p=S.plan||{},d=S.drive||{},au=S.autonomy||{};
+  $('demoOpts').hidden=mode!=='demo';$('autoInfo').hidden=mode==='demo';
+  if(mode!=='demo'){const wa=S.work_area||{};$('autoInfo').innerHTML=`자율 상태: <b>${esc(au.state||'노드 없음')}</b>`+(au.dry_run?' · <span class="st-warn">dry_run — 계획만 하고 움직이지 않습니다</span>':'')+(mode==='fence'?`<br>작업영역: ${esc(JSON.stringify(wa.work_area||au.work_area||wa).slice(0,120))}`:'');}
+  if(document.activeElement!==$('optRepeat'))$('optRepeat').checked=!!m.repeat;
+  if(document.activeElement!==$('optConfirm'))$('optConfirm').checked=!!p.plan_only;
+  if(paths===null&&tab==='main'){paths=undefined;loadPaths();}
+  const steps=m.steps||[];$('stepSub').textContent=steps.length?`${steps.length}단계`+(m.laps?` · ${m.laps}바퀴`:''):'';
+  $('steps').innerHTML=steps.map((s,i)=>{const st=s.state||'';const c=st==='진행'?'cur':st.startsWith('완료')?'done':/실패|타임아웃|거부/.test(st)?'fail':'';return `<li class="${c}">${i+1}. ${esc(s.step)} <span class="muted small">${esc(st)}</span></li>`;}).join('')||'<li class="muted">단계 없음</li>';
+  const ph=m.phase||'idle';const act=$('activity');act.textContent=m.detail||'대기';act.className='act'+(ph==='failed'?' bad':ph==='paused'?' warn':ph==='done'?' ok':'');
+  $('kMission').textContent=`${ph}${m.stop_after?' · 단계 후 정지 예약':''}`;
+  $('kPlan').textContent=p.phase?`${p.phase} · ${p.detail||''}`:'–';
+  $('kDrive').textContent=d.moving?`이동 중 · 남은 ${d.left_mm}mm`:(d.detail||'정지');
+  const busy=ph==='run';const resumable=ph==='paused'||(ph==='failed'&&m.resume_at!=null);
+  $('bStart').disabled=busy||!can();$('bStart').textContent=ph==='paused'||resumable?'처음부터 시작':'작업 시작';
+  $('bResume').hidden=!resumable;$('bResume').disabled=!can();$('bResume').textContent=ph==='paused'?`이어서 시작 (${(m.current??0)+2}단계부터)`:`중단된 ${(m.resume_at??0)+1}단계부터 다시`;
+  $('bStopAfter').disabled=!busy||!can();$('bStopAfter').classList.toggle('on',!!m.stop_after);$('bStopAfter').textContent=m.stop_after?'단계 후 정지 취소':'이 단계 끝나고 정지';
+}
+
+/* ---------- 작업도 ---------- */
+let MAP=null,mapT=0,mapView='path',mapPicked=false;
+document.querySelectorAll('[data-mv]').forEach(b=>b.onclick=()=>{mapView=b.dataset.mv;mapPicked=true;markMv();drawMap();});
+function markMv(){document.querySelectorAll('[data-mv]').forEach(x=>x.classList.toggle('on',x.dataset.mv===mapView));}
+async function loadMap(){try{MAP=await getJ('/map');}catch(e){MAP=null;}
+  if(!mapPicked){mapView=mode==='demo'?'path':'auto';markMv();}drawMap();}
+function fitXf(cv,pts,flipY,pad){const w=cv.clientWidth||600,h=Math.max(220,Math.round(w*0.45));const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
+  let x0=Math.min(...xs)-pad,x1=Math.max(...xs)+pad,y0=Math.min(...ys)-pad,y1=Math.max(...ys)+pad;const s=Math.min(w/(x1-x0),h/(y1-y0));
+  const ox=(w-(x1-x0)*s)/2,oy=(h-(y1-y0)*s)/2;return{w,h,s,x0,x1,y0,y1,X:x=>ox+(x-x0)*s,Y:y=>flipY?h-(oy+(y-y0)*s):oy+(y-y0)*s};}
+function prepCv(cv,f){const dpr=devicePixelRatio||1;cv.style.height=f.h+'px';cv.width=f.w*dpr;cv.height=f.h*dpr;const c=cv.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);c.fillStyle='#0C0F13';c.fillRect(0,0,f.w,f.h);return c;}
+function gridLines(c,f,step,col){c.strokeStyle=col;c.lineWidth=1;c.beginPath();for(let x=Math.ceil(f.x0/step)*step;x<=f.x1;x+=step){c.moveTo(f.X(x),0);c.lineTo(f.X(x),f.h);}for(let y=Math.ceil(f.y0/step)*step;y<=f.y1;y+=step){c.moveTo(0,f.Y(y));c.lineTo(f.w,f.Y(y));}c.stroke();}
+function robotBox(c,f,x,y,lab){const L=900,Wd=700;c.strokeStyle='#4DA3FF';c.lineWidth=2;c.fillStyle='rgba(77,163,255,.15)';const a=f.X(x-L/2),b=f.Y(y+Wd/2),w=L*f.s,h=Wd*f.s;
+  c.fillRect(Math.min(a,a+w),Math.min(b,f.Y(y-Wd/2)),Math.abs(w),Math.abs(f.Y(y-Wd/2)-b));c.strokeRect(Math.min(a,a+w),Math.min(b,f.Y(y-Wd/2)),Math.abs(w),Math.abs(f.Y(y-Wd/2)-b));
+  c.fillStyle='#A9D4FF';c.beginPath();c.moveTo(f.X(x+L/2),f.Y(y));c.lineTo(f.X(x+L/2-120),f.Y(y+90));c.lineTo(f.X(x+L/2-120),f.Y(y-90));c.fill();
+  c.font='11px sans-serif';c.fillText(lab,f.X(x-L/2)+4,Math.min(b,f.Y(y-Wd/2))-4);}
+function drawMap(){const cv=$('mapCv');if(tab!=='main'||!cv.clientWidth)return;
+  if(mapView==='path'){const P=MAP&&MAP.path;
+    if(!P||P.error||!P.waypoints){const f=fitXf(cv,[[0,0],[1000,500]],true,100),c=prepCv(cv,f);c.fillStyle='#7D8995';c.font='14px sans-serif';c.fillText(P&&P.error?P.error:'경로 정보 없음 — 경로를 고르면 나옵니다',16,30);$('mapSub').textContent='';$('mapLegend').textContent='';return;}
+    const W=P.waypoints,pts=W.map(w=>[w[0],w[1]]).concat([P.robot]);const f=fitXf(cv,pts,true,500),c=prepCv(cv,f);
+    gridLines(c,f,100,'#1C2229');gridLines(c,f,500,'#2A323C');
+    c.strokeStyle='rgba(77,163,255,.55)';c.lineWidth=2;c.setLineDash([6,5]);c.beginPath();W.forEach((w,i)=>i?c.lineTo(f.X(w[0]),f.Y(w[1])):c.moveTo(f.X(w[0]),f.Y(w[1])));c.stroke();c.setLineDash([]);
+    const curWp=(P.current!=null&&P.step_wp&&P.phase==='run')?P.step_wp[P.current]:null;let nd=0,nf=0;
+    W.forEach((w,i)=>{const rs=(P.ties||{})[String(i)]||[],r=rs[rs.length-1];let col='#3A4552',txt='';
+      if(w[2]){col='#2F7DD8';if(r){nd+=r.done||0;nf+=(r.failed||0);col=(r.failed||0)?'#F2A93B':(r.done?'#3CCB7F':'#7D8995');txt=`${r.done||0}/${r.n}`;}}
+      c.fillStyle=col;c.beginPath();c.arc(f.X(w[0]),f.Y(w[1]),w[2]?12:6,0,7);c.fill();
+      if(i===curWp){c.strokeStyle='#FFC66B';c.lineWidth=3;c.beginPath();c.arc(f.X(w[0]),f.Y(w[1]),17,0,7);c.stroke();}
+      c.fillStyle='#fff';c.font='bold 11px sans-serif';c.textAlign='center';if(w[2])c.fillText(i+1,f.X(w[0]),f.Y(w[1])+4);
+      if(txt){c.fillStyle='#E8EDF2';c.font='11px sans-serif';c.fillText(txt,f.X(w[0]),f.Y(w[1])-17);}c.textAlign='left';});
+    // 검출 교차점: 자리(웨이포인트) 기준 dU 전진 · dV 우측 → x=+dU, y(좌측)=−dV
+    const PC={done:'#3CCB7F',failed:'#FF6B63',excluded:'#9AA6B2',skipped:'#9AA6B2',unreach:'#E8EDF2',lowconf:'#5C6672',depth:'#8C6BD8',dup:'#5C6672'};let nx=0;
+    W.forEach((w,i)=>{((P.ties||{})[String(i)]||[]).forEach(r=>(r.pts||[]).forEach(q=>{const x=f.X(w[0]+q[0]),y=f.Y(w[1]-q[1]);nx++;
+      c.lineWidth=2;if(q[2]==='unreach'||q[2]==='depth'){c.strokeStyle=PC[q[2]];c.beginPath();c.arc(x,y,5,0,7);c.stroke();}
+      else{c.fillStyle=PC[q[2]]||'#7D8995';c.beginPath();c.arc(x,y,q[2]==='lowconf'||q[2]==='dup'?3:5.5,0,7);c.fill();}}));});
+    robotBox(c,f,P.robot[0],P.robot[1],'로봇 (단계로 추정)');
+    if(P.reach){const r=P.reach;c.strokeStyle='rgba(60,203,127,.8)';c.setLineDash([4,4]);c.lineWidth=1.5;
+      c.strokeRect(f.X(P.robot[0]+r[0]),f.Y(P.robot[1]-r[2]),(r[1]-r[0])*f.s,(r[3]-r[2])*f.s);c.setLineDash([]);
+      c.fillStyle='rgba(60,203,127,.9)';c.font='11px sans-serif';c.fillText('결속 가능 영역',f.X(P.robot[0]+r[0])+4,f.Y(P.robot[1]-r[2])+14);}
+    c.fillStyle='#7D8995';c.font='11px sans-serif';c.fillText('x 전진 →   y 좌측 ↑   격자 100 mm',8,f.h-8);
+    $('mapSub').textContent=`${P.name||(P.file||'').split('/').pop()} · 결속 ${nd}점 · 실패 ${nf}`;
+    $('mapLegend').innerHTML='자리: <span class="st-ok">●</span> 다 묶음 <span class="st-warn">●</span> 실패 있음 <span style="color:#2F7DD8">●</span> 예정 <span style="color:#FFC66B">○</span> 지금 (숫자 = 완료/계획)<br>교차점: <span class="st-ok">•</span> 결속 <span class="st-bad">•</span> 실패 <span style="color:#9AA6B2">•</span> 제외·건너뜀 ○ 도달 불가 <span style="color:#8C6BD8">○</span> 깊이 밖(하부근?) <span style="color:#5C6672">•</span> 신뢰도 낮음 — 결속 가능 영역 중심 기준 (로봇 위치는 단계로 추정)';
+  }else{const A=MAP&&MAP.autonomy;
+    if(!A||!A.cells){const f=fitXf(cv,[[0,0],[1000,500]],false,100),c=prepCv(cv,f);c.fillStyle='#7D8995';c.font='14px sans-serif';c.fillText('자율 지도 없음 — 현장 모드로 한 번 돌면 생깁니다 (~/rebar_runs)',16,30);$('mapSub').textContent='';$('mapLegend').textContent='';return;}
+    const pose=A.live_pose&&A.live_pose[0]!=null?A.live_pose:A.pose;const pts=A.cells.map(q=>q.uv).concat([pose]);const f=fitXf(cv,pts,false,450),c=prepCv(cv,f);
+    gridLines(c,f,200,'#1C2229');
+    const pu=(A.pitch&&A.pitch[0])||200,pv=(A.pitch&&A.pitch[1])||200;const COL={tied:'#3CCB7F',pending:'#2F7DD8',failed:'#FF6B63',empty:'#2A323C'};
+    A.cells.forEach(q=>{const x=f.X(q.uv[0]),y=f.Y(q.uv[1]),a=pu*0.55*f.s,b=pv*0.55*f.s;c.fillStyle=COL[q.state]||'#7D8995';if(q.state==='empty'){c.strokeStyle='#3A4552';c.strokeRect(x-a/2,y-b/2,a,b);}else c.fillRect(x-a/2,y-b/2,a,b);});
+    const L=800,Wd=600;c.strokeStyle='#4DA3FF';c.lineWidth=2;c.fillStyle='rgba(77,163,255,.15)';c.fillRect(f.X(pose[0]-L/2),f.Y(pose[1]-Wd/2),L*f.s,Wd*f.s);c.strokeRect(f.X(pose[0]-L/2),f.Y(pose[1]-Wd/2),L*f.s,Wd*f.s);
+    c.fillStyle='#A9D4FF';c.beginPath();c.moveTo(f.X(pose[0]+L/2),f.Y(pose[1]));c.lineTo(f.X(pose[0]+L/2-120),f.Y(pose[1]-90));c.lineTo(f.X(pose[0]+L/2-120),f.Y(pose[1]+90));c.fill();
+    c.fillStyle='#7D8995';c.font='11px sans-serif';c.fillText('u 전진 →   v 우측 ↓   격자 200 mm',8,f.h-8);
+    const k=A.counts||{};$('mapSub').textContent=`${A.file} · ${A.age_s}s 전 · 결속 ${k.tied||0} · 남음 ${k.pending||0} · 실패 ${k.failed||0}`;
+    $('mapLegend').innerHTML='<span class="st-ok">■</span> 결속 &nbsp;<span style="color:#2F7DD8">■</span> 남은 교차점 &nbsp;<span class="st-bad">■</span> 실패 &nbsp;□ 비어 있음(철근 없음) — 정차할 때마다 갱신';}
+}
+
+/* ---------- 검출 확인 ---------- */
+let excl=new Set(),exclKey='',imgT=0,lastDetAge=null;
+function rDetect(){
+  if(!S)return;const p=S.plan||{};const planned=p.phase==='planned';
+  const dAge=(S.image_age||{}).detection,fresh=dAge!=null&&lastDetAge!=null&&dAge<lastDetAge;lastDetAge=dAge??lastDetAge;
+  // 새 검출 파일이 생겼으면(나이가 줄었으면) 절약 모드에서도 한 번 받는다
+  if(fresh&&visible())imgT=0;
+  if(Date.now()-imgT>(saveMode?1e12:3000)&&visible()){imgT=Date.now();if((S.images||[]).includes('detection')){$('detImgNote').textContent=dAge!=null?`마지막 검출 ${dAge<90?Math.round(dAge)+'초':Math.round(dAge/60)+'분'} 전 (data/vision/detect_debug.png)`:'검출 영상 없음';const im=$('detImg');im.src=HOST+'/img/detection.jpg?t='+Date.now();}else $('detImgNote').textContent='detection 영상이 아직 없습니다 (검출이 한 번 돌아야 생깁니다).';}
+  const key=(p.points||[]).map(x=>x.idx).join(',');if(key!==exclKey){exclKey=key;excl=new Set((p.points||[]).filter(x=>(x.state||'').startsWith('제외')).map(x=>x.idx));}
+  $('detSub').textContent=p.phase?`${p.phase} · 계획 ${(p.points||[]).length} · 빠짐 ${(p.rejected||[]).length}`:'';
+  $('confirmMsg').textContent=planned?`결속 ${(p.points||[]).length-excl.size}점 계획됨. 맞으면 "이대로 결속".`:p.plan_only?'검출 확인 켜짐 — 다음 자리에서 여기서 승인합니다.':'자동 결속 중 — 결과만 보여 줍니다.';
+  $('confirmMsg').className='act'+(planned?' warn':'');
+  ['bExec','bRedetect','bSkip'].forEach(i=>$(i).disabled=!planned||!can());
+  $('ptRows').innerHTML=(p.points||[]).map(x=>`<tr><td class="mono">${x.idx}</td><td>${x.pose}</td><td class="mono">${(x.stage_mm||[]).join(', ')}</td><td class="${(x.state||'').startsWith('제외')?'st-warn':x.state==='완료'?'st-ok':/실패|타임/.test(x.state)?'st-bad':''}">${esc(x.state)}</td><td>${planned?`<button data-ex="${x.idx}">${excl.has(x.idx)?'넣기':'빼기'}</button>`:''}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">계획 없음</td></tr>';
+  document.querySelectorAll('[data-ex]').forEach(b=>b.onclick=()=>{const i=+b.dataset.ex;excl.has(i)?excl.delete(i):excl.add(i);cmd('plan/exclude',{idx:[...excl]});});
+  $('rejRows').innerHTML=(p.rejected||[]).map(x=>`<tr><td class="mono">${x.idx}</td><td class="st-warn">${esc(x.why)}</td><td class="mono">${(x.cam_mm||[]).join(', ')}</td></tr>`).join('')||'<tr><td colspan="3" class="muted">없음</td></tr>';
+}
+$('detImg').onclick=()=>{$('detImg').src=HOST+'/img/detection.jpg?t='+Date.now();};
+$('detImg').onerror=()=>{$('detImgNote').textContent='영상을 못 받았습니다.';};
+$('bExec').onclick=()=>cmd('plan/execute',null,'결속을 시작합니다');
+$('bRedetect').onclick=()=>cmd('plan/redetect',null,'다시 검출합니다');
+$('bSkip').onclick=()=>cmd('plan/skip',null,'이 자리를 건너뜁니다');
+
+/* ---------- 웨이포인트 ---------- */
+let wp=[],tpl='rect';
+document.querySelectorAll('[data-tpl]').forEach(b=>b.onclick=()=>{tpl=b.dataset.tpl;document.querySelectorAll('[data-tpl]').forEach(x=>x.classList.toggle('on',x===b));});
+const snapY=v=>Math.round(v/MM_TURN)*MM_TURN;
+$('bTpl').onclick=()=>{const W=Math.max(100,+$('tW').value||0),Hh=snapY(+$('tH').value||0),st=Math.max(100,+$('tS').value||0);
+  const run=(x0,x1,y,t=1)=>{const out=[],n=Math.max(1,Math.round(Math.abs(x1-x0)/st));for(let i=1;i<=n;i++)out.push([Math.round(x0+(x1-x0)*i/n),y,t]);return out;};
+  // ⚠ 시작점으로 돌아오는 마지막 점은 결속하지 않는다 — 반복하면 1번 점에서 다시 묶어 중복 결속이 된다 (2026-12-03 현장 확인)
+  wp=[[0,0,1],...run(0,W,0)];
+  if(tpl==='rect'&&Hh!==0){wp.push([W,Hh,1],...run(W,0,Hh));wp.push([0,0,0]);}
+  else if(tpl==='line'){wp.push([0,0,0]);}   // 직선 왕복: 가며 묶고, 돌아올 때는 같은 자리라 묶지 않는다
+  $('wpName').value=tpl==='rect'?'시연_ㅁ':'시연_직선';rWpList();};
+$('bWpClear').onclick=()=>{wp=[];rWpList();};
+function toSteps(){const out=[];if(!wp.length)return out;if(wp[0][2])out.push('tie');
+  for(let k=1;k<wp.length;k++){const dx=wp[k][0]-wp[k-1][0],dy=wp[k][1]-wp[k-1][1];
+    if(Math.abs(dx)>1&&Math.abs(dy)>1){out.push('⚠ 대각선');continue;}
+    if(Math.abs(dx)>1)out.push(`drive ${dx}`);else if(Math.abs(dy)>1){let t=Math.round(dy/MM_TURN);while(t){const s=Math.max(-4,Math.min(4,t));out.push(`lateral ${s>0?'+':''}${s}`);t-=s;}}else continue;
+    if(wp[k][2])out.push('tie');}
+  return out;}
+function rWpList(){
+  $('wpCount').textContent=`${wp.length}점`;
+  $('wpRows').innerHTML=wp.map((p,i)=>`<tr><td class="mono">${i+1}</td><td class="mono">${p[0]}, ${p[1]}</td><td><input type="checkbox" data-wt="${i}" ${p[2]?'checked':''} aria-label="${i+1}번 결속"></td><td><button data-wd="${i}">삭제</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">템플릿을 쓰거나 지도를 눌러 추가</td></tr>';
+  document.querySelectorAll('[data-wt]').forEach(c=>c.onchange=()=>{wp[+c.dataset.wt][2]=c.checked?1:0;rWpList();});
+  document.querySelectorAll('[data-wd]').forEach(b=>b.onclick=()=>{wp.splice(+b.dataset.wd,1);rWpList();});
+  const st=toSteps();let warn='';
+  if(wp.length>1){const a=wp[0],z=wp[wp.length-1];if(a[0]===z[0]&&a[1]===z[1]&&a[2]&&z[2])warn='\n⚠ 마지막 점이 시작점과 같고 둘 다 결속 — 반복하면 같은 자리를 두 번 묶습니다. 마지막 점 결속을 끄세요.';}
+  const seen=new Set(),dup=[];wp.forEach((p,i)=>{if(!p[2])return;const k=p[0]+','+p[1];if(seen.has(k)&&!(i===wp.length-1&&warn))dup.push(i+1);seen.add(k);});
+  if(dup.length)warn+=`\n⚠ 같은 자리 결속 중복: ${dup.join(', ')}번`;
+  $('wpSteps').textContent=st.length?st.join(', ')+`\n→ ${st.length}단계, 결속 ${st.filter(s=>s==='tie').length}곳`+warn:'–';drawWp();
+}
+function wpXf(cv){const xs=wp.map(p=>p[0]).concat([0,1500]),ys=wp.map(p=>p[1]).concat([-300,600]);const x0=Math.min(...xs)-200,x1=Math.max(...xs)+200,y0=Math.min(...ys)-200,y1=Math.max(...ys)+200;
+  const w=cv.clientWidth,h=w*0.6;const s=Math.min(w/(x1-x0),h/(y1-y0));return{w,h,s,X:x=>(x-x0)*s+(w-(x1-x0)*s)/2,Y:y=>h-((y-y0)*s+(h-(y1-y0)*s)/2),ix:u=>(u-(w-(x1-x0)*s)/2)/s+x0,iy:v=>(h-v-(h-(y1-y0)*s)/2)/s+y0,x0,x1,y0,y1};}
+function drawWp(){const cv=$('wpCv');if(tab!=='wp'||!cv.clientWidth)return;const f=wpXf(cv),dpr=devicePixelRatio||1;cv.style.height=f.h+'px';cv.width=f.w*dpr;cv.height=f.h*dpr;const c=cv.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);
+  c.fillStyle='#0C0F13';c.fillRect(0,0,f.w,f.h);c.strokeStyle='#232A32';c.lineWidth=1;c.beginPath();
+  for(let x=Math.ceil(f.x0/100)*100;x<=f.x1;x+=100){c.moveTo(f.X(x),0);c.lineTo(f.X(x),f.h);}for(let y=Math.ceil(f.y0/100)*100;y<=f.y1;y+=100){c.moveTo(0,f.Y(y));c.lineTo(f.w,f.Y(y));}c.stroke();
+  c.strokeStyle='#4A5563';c.beginPath();c.moveTo(f.X(0),0);c.lineTo(f.X(0),f.h);c.moveTo(0,f.Y(0));c.lineTo(f.w,f.Y(0));c.stroke();
+  c.fillStyle='#7D8995';c.font='12px sans-serif';c.fillText('시작 (0,0) · x 전진 →',f.X(0)+6,f.Y(0)-6);
+  if(wp.length){c.strokeStyle='rgba(77,163,255,.7)';c.lineWidth=2.5;c.beginPath();wp.forEach((p,i)=>i?c.lineTo(f.X(p[0]),f.Y(p[1])):c.moveTo(f.X(p[0]),f.Y(p[1])));c.stroke();
+    wp.forEach((p,i)=>{c.fillStyle=p[2]?'#2F7DD8':'#5C6672';c.beginPath();c.arc(f.X(p[0]),f.Y(p[1]),10,0,7);c.fill();c.fillStyle='#fff';c.font='bold 11px sans-serif';c.textAlign='center';c.fillText(i+1,f.X(p[0]),f.Y(p[1])+4);c.textAlign='left';});}
+}
+$('wpCv').onclick=e=>{const cv=e.currentTarget,r=cv.getBoundingClientRect(),f=wpXf(cv);let x=Math.round(f.ix(e.clientX-r.left)/50)*50,y=snapY(f.iy(e.clientY-r.top));
+  if(wp.length){const L=wp[wp.length-1];if(Math.abs(x-L[0])>=Math.abs(y-L[1]))y=L[1];else x=L[0];if(x===L[0]&&y===L[1])return;}wp.push([x,y,1]);rWpList();};
+$('bWpSave').onclick=async()=>{const name=$('wpName').value.trim();if(toSteps().some(s=>s.startsWith('⚠'))){toast('대각선 구간이 있습니다','bad');return;}
+  if(await cmd('path/custom',{name,waypoints:wp},`"${name}" 저장 · 선택됨`))loadPaths();};
+function rWp(){if(S&&S.lateral_mm_per_turn)MM_TURN=S.lateral_mm_per_turn;$('mmTurn').textContent=MM_TURN;}
+
+/* ---------- 작업영역 ---------- */
+[['bCorner','corner','현재 위치를 기록했습니다'],['bAreaDone','done','작업영역을 확정했습니다'],['bAreaClear','clear','작업영역을 해제했습니다'],['bAreaReload','reload','파일에서 다시 읽었습니다'],['bAreaShow','show','로그에 출력했습니다']].forEach(([id,c,m])=>$(id).onclick=()=>cmd('area/'+c,null,m));
+document.querySelectorAll('[data-dj]').forEach(b=>b.onclick=()=>cmd('drive/jog',{mm:+b.dataset.dj}));
+document.querySelectorAll('[data-lj]').forEach(b=>b.onclick=()=>cmd('lateral/jog',{turns:+b.dataset.lj}));
+function drawBeacons(){const cv=$('bcCv');if(tab!=='area'||!cv.clientWidth||!S)return;const B=S.beacons||{},st=B.stationary||[],h=B.hedge;
+  const pts=st.map(b=>[b.x,b.y]);if(h)pts.push([h.x,h.y]);(B.trail||[]).forEach(p=>pts.push(p));
+  if(!pts.length){const f=fitXf(cv,[[0,0],[2,1]],true,0.3),c=prepCv(cv,f);c.fillStyle='#7D8995';c.font='14px sans-serif';c.fillText('비컨 신호 없음 — marvelmind 드라이버가 떠 있는지 확인 (ui_v2.yaml launch.use_marvelmind)',12,28);return;}
+  const f=fitXf(cv,pts,true,0.35),c=prepCv(cv,f);gridLines(c,f,0.5,'#1C2229');
+  if(st.length>=3){const cx=st.reduce((a,b)=>a+b.x,0)/st.length,cy=st.reduce((a,b)=>a+b.y,0)/st.length;const o=[...st].sort((a,b)=>Math.atan2(a.y-cy,a.x-cx)-Math.atan2(b.y-cy,b.x-cx));
+    c.fillStyle='rgba(60,203,127,.08)';c.strokeStyle='rgba(60,203,127,.8)';c.lineWidth=2;c.setLineDash([6,4]);c.beginPath();o.forEach((b,i)=>i?c.lineTo(f.X(b.x),f.Y(b.y)):c.moveTo(f.X(b.x),f.Y(b.y)));c.closePath();c.fill();c.stroke();c.setLineDash([]);
+    o.forEach((b,i)=>{const n=o[(i+1)%o.length];const L=Math.hypot(n.x-b.x,n.y-b.y);c.fillStyle='#7FE0A6';c.font='11px sans-serif';c.textAlign='center';c.fillText(L.toFixed(2)+' m',f.X((b.x+n.x)/2),f.Y((b.y+n.y)/2)-4);});c.textAlign='left';}
+  st.forEach(b=>{const x=f.X(b.x),y=f.Y(b.y);c.save();c.translate(x,y);c.rotate(Math.PI/4);c.fillStyle=b.age>10?'#7D8995':'#3CCB7F';c.fillRect(-8,-8,16,16);c.restore();c.fillStyle='#E8EDF2';c.font='bold 11px sans-serif';c.fillText(String(b.addr),x+11,y-9);});
+  const tr=B.trail||[];if(tr.length>1){c.strokeStyle='rgba(77,163,255,.5)';c.lineWidth=2;c.beginPath();tr.forEach((p,i)=>i?c.lineTo(f.X(p[0]),f.Y(p[1])):c.moveTo(f.X(p[0]),f.Y(p[1])));c.stroke();}
+  if(h){const x=f.X(h.x),y=f.Y(h.y);c.fillStyle=h.ok&&h.age<2?'#4DA3FF':'#FF6B63';c.beginPath();c.arc(x,y,8,0,7);c.fill();
+    c.strokeStyle='#A9D4FF';c.lineWidth=2;const a=h.angle*Math.PI/180;c.beginPath();c.moveTo(x,y);c.lineTo(x+22*Math.cos(a),y-22*Math.sin(a));c.stroke();
+    c.fillStyle='#E8EDF2';c.font='11px sans-serif';c.fillText(`장비 ${h.addr} (${h.x.toFixed(2)}, ${h.y.toFixed(2)})`,x+12,y+16);}
+  c.fillStyle='#7D8995';c.font='11px sans-serif';c.fillText('비컨 맵 좌표 · x → · y ↑ · 격자 0.5 m · 선 = 장비 궤적(2분)',8,f.h-8);
+  $('bcRows').innerHTML=st.map(b=>`<tr><td class="mono">${b.addr}</td><td class="mono">${b.x.toFixed(2)}, ${b.y.toFixed(2)}, ${b.z.toFixed(2)}</td><td class="${b.age>10?'st-warn':'st-ok'}">${b.age>10?b.age+'s 전':'정상'}</td></tr>`).join('')||'<tr><td colspan="3" class="muted">고정 비컨 좌표가 아직 안 왔습니다</td></tr>';}
+function rArea(){if(!S)return;drawBeacons();$('waJson').textContent=JSON.stringify(S.work_area||{},null,1).slice(0,1500)||'–';$('auJson').textContent=JSON.stringify(S.autonomy||{},null,1).slice(0,1500)||'–';
+  const mm=S.marvelmind||{},hh=(S.beacons||{}).hedge;$('mmKv').innerHTML=`<dt>장비 비컨</dt><dd class="${hh&&hh.ok&&hh.age<2?'st-ok':'st-bad'}">${hh?`${hh.addr}번 · ${hh.ok?'유효':'무효(가림?)'} · ${hh.hz} Hz · ${hh.age}s 전 · 무효 ${(hh.bad_frac*100).toFixed(0)}%`:'신호 없음'}</dd><dt>브리지</dt><dd class="${mm.ok?'st-ok':'st-warn'}">${mm.ok===undefined?'노드 없음':mm.ok?'정상':'끊김'} · ${mm.rate_hz??'–'} Hz · 버림 ${mm.n_dropped??'–'}</dd>`;}
+
+/* ---------- 모니터링 ---------- */
+let deckArm=0;
+$('bDeckOn').onclick=()=>cmd('deck_edge',{on:true},'데크 끝 판정을 켰습니다 — 주행 카메라가 뜨는 30초~1분 동안 주행이 멈춰 있습니다');
+$('bDeckOff').onclick=()=>{if(!deckArm){deckArm=setTimeout(()=>{deckArm=0;},4000);$('bDeckOff').textContent='한 번 더 누르면 끕니다';$('bDeckOff').className='arm';return;}
+  clearTimeout(deckArm);deckArm=0;cmd('deck_edge',{on:false},'데크 끝 판정과 주행 카메라를 껐습니다 (시연 모드)');};
+let preset='state',camT=0,bigCam=null,bigBusy=false;
+const CAMN={work:'작업 카메라',detection:'검출 결과',front:'전방 ZED',rear:'후방 ZED',left:'좌측',right:'우측'};
+const PNOTE={state:'상태 토픽만. 분당 약 2 MB.',work:'+ 작업 카메라 JPEG · 깊이 무손실. 분당 약 0.3 GB.',all:'+ 좌·우 · ZED 전·후방 (압축) · 깊이 무손실. 분당 약 1 GB. 현장 상시 기록용.',raw:'작업·좌·우 카메라 원본 + ZED 압축. 분당 약 4 GB — 5분 뒤 자동 정지. 장면 수집용.'};
+document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{preset=b.dataset.preset;document.querySelectorAll('[data-preset]').forEach(x=>x.classList.toggle('on',x===b));$('presetNote').textContent=PNOTE[preset];});
+$('bBag').onclick=async()=>{const on=S&&S.rosbag&&S.rosbag.on;if(await cmd(on?'rosbag/stop':'rosbag/start',on?null:{preset},on?'기록을 저장했습니다':'기록을 시작했습니다'))setTimeout(loadBags,800);};
+async function loadBags(){try{const b=await getJ('/bags');$('bagList').innerHTML=b.bags.slice(0,6).map(x=>`<li>${esc(x.name)} · ${x.mb}MB${x.recording?' (기록 중)':''}</li>`).join('')||'<li>없음</li>';$('bagInfo').textContent=`${b.root} · 디스크 ${b.disk_free_gb}GB 남음`;}catch(e){$('bagInfo').textContent='목록을 못 받았습니다: '+e.message;}}
+const TOPICS=[['homing','/homing_status'],['mission','/mission/status'],['stage','/stage/status'],['drive','/drive/status'],['plan','/plan/status'],['tying','/tying/status'],['autonomy','/autonomy/status'],['work_area','/work_area/status'],['deck_edge','/deck_edge/status'],['obstacle','/obstacle_status'],['marvelmind','/marvelmind/status'],['z_watchdog','/z_watchdog/status'],['detector','/rebar/detector_status'],['control_mode','/control_mode'],['lateral','/lateral/state'],['safety','/safety/state']];
+function rMon(){if(!S)return;const ag=S.age_sec||{};
+  $('nodes').innerHTML=TOPICS.map(([k,t])=>{const a=ag[k];const c=a==null?'st-bad':a>3?'st-warn':'st-ok';return `<span class="mono">${t}</span><span class="${c}">${a==null?'안 옴':a>3?'멈춤':'정상'}</span><span class="muted mono">${a==null?'':a+' s'}</span>`;}).join('');
+  const sy=S.system||{};$('sys').innerHTML=`<span>CPU ${sy.cpu??'–'}%</span><span>GPU ${sy.gpu??'–'}%</span><span>온도 ${sy.temp_c??'–'}°C</span><span>디스크 ${sy.disk_free_gb??'–'}GB</span>`;
+  const sf=S.safety||{};$('safeKv').innerHTML=`<dt>비상정지</dt><dd>${S.estop}</dd><dt>STOP 스위치</dt><dd>${sf.stop_switch??'–'}</dd><dt>입력 두절</dt><dd>${sf.inputs_stale??'–'}</dd><dt>막힌 축</dt><dd>${(sf.blocked_axes||[]).join(', ')||'없음'}</dd><dt>사유</dt><dd>${esc(sf.reason||'')}</dd><dt>제어 모드</dt><dd>${esc(JSON.stringify(S.control_mode||{}))}</dd>`;
+  const b=S.rosbag||{};$('bagState').innerHTML=b.on?`<span class="st-bad">● ${esc(b.name)} · ${esc(b.preset)} · ${b.mb}MB${b.limit?` · ${Math.max(0,Math.round(b.limit-b.sec))}초 뒤 자동 정지`:''}</span>`:'<span class="muted">꺼짐</span>';$('bBag').textContent=b.on?'기록 정지':'기록 시작';$('bBag').className=b.on?'ghostbad':'pri';
+  const imgs=S.images||[],g=$('camGrid'),ia=S.image_age||{};
+  if(g.dataset.k!==imgs.join()){g.dataset.k=imgs.join();if(!bigCam||!imgs.includes(bigCam))bigCam=imgs.includes('work')?'work':imgs[0];
+    g.innerHTML=imgs.map(n=>`<figure><img class="img" style="min-height:80px;cursor:pointer" data-cam="${esc(n)}" alt="${esc(CAMN[n]||n)}"><figcaption>${esc(CAMN[n]||n)} <span data-age="${esc(n)}"></span></figcaption></figure>`).join('')||'<div class="muted small">등록된 영상이 없습니다 (ui_v2.yaml 의 img_topics).</div>';
+    g.querySelectorAll('[data-cam]').forEach(im=>im.onclick=()=>{bigCam=im.dataset.cam;});
+    g.querySelectorAll('[data-cam]').forEach(im=>{im.src=HOST+'/img/'+encodeURIComponent(im.dataset.cam)+'.jpg?t='+Date.now();});}   // 처음 한 장은 절약 모드에서도 받는다
+  g.querySelectorAll('[data-age]').forEach(sp=>{const a=ia[sp.dataset.age];sp.textContent=a==null?'· 대기':a>3?`· ${a}s 전`:'';sp.className=a!=null&&a>3?'st-warn':'muted';});
+  $('camSub').textContent=imgs.length?`${imgs.length}대`:'';
+  if(!visible())return;
+  if(Date.now()-camT>(saveMode?1e12:2500)){camT=Date.now();g.querySelectorAll('[data-cam]').forEach(im=>{if(im.dataset.cam!==bigCam)im.src=HOST+'/img/'+encodeURIComponent(im.dataset.cam)+'.jpg?t='+Date.now();});}
+  $('camBigCap').textContent=bigCam?(CAMN[bigCam]||bigCam):'';
+  if(bigCam&&!bigBusy){bigBusy=true;const im=$('camBig');im.onload=im.onerror=()=>{setTimeout(()=>{bigBusy=false;},saveMode?1000:250);};im.src=HOST+'/img/'+encodeURIComponent(bigCam)+'.jpg?t='+Date.now();}
+}
+
+/* ---------- 호밍·수동 ---------- */
+$('bHome').onclick=()=>cmd('homing',null,'호밍을 시작했습니다');
+document.querySelectorAll('[data-decl]').forEach(b=>b.onclick=()=>cmd('homing/yaw_declare',{pose:+b.dataset.decl},`${b.dataset.decl}번 자세로 선언했습니다`));
+$('jogBtns').innerHTML=[['x',-10],['x',-1],['x',1],['x',10],['y',-10],['y',-1],['y',1],['y',10],['z',10],['z',1],['z',-1],['z',-10]].map(([a,d])=>`<button class="mono" data-jog="${a},${d}" style="flex:0 0 calc(25% - 4px)">${a.toUpperCase()} ${d>0?'+':''}${d}</button>`).join('');
+document.querySelectorAll('[data-jog]').forEach(b=>b.onclick=()=>{const[a,d]=b.dataset.jog.split(',');cmd('stage/jog',{axis:a,mm:+d});});
+let gunArm=0;
+$('bGunOff').onclick=async()=>{if(await cmd('gun_enabled',{value:false},'결속 총 꺼짐'))$('gunState').textContent='마지막 설정: 꺼짐';};
+$('bGunOn').onclick=async()=>{if(Date.now()-gunArm>4000){gunArm=Date.now();$('bGunOn').className='arm';$('bGunOn').textContent='한 번 더 누르면 켭니다';setTimeout(()=>{$('bGunOn').className='';$('bGunOn').textContent='총 켜기';},4000);return;}
+  gunArm=0;$('bGunOn').className='';$('bGunOn').textContent='총 켜기';if(await cmd('gun_enabled',{value:true},'결속 총 켜짐 — 주의'))$('gunState').textContent='마지막 설정: 켜짐';};
+function rHome(){if(!S)return;const h=S.homing||{},st=S.stage||{};
+  const a=$('homeAct');a.textContent=`${h.state||'–'}${h.axis?' · '+h.axis:''} — ${h.detail||''}`;a.className='act'+(h.state==='failed'?' bad':h.state==='done'?' ok':h.state&&h.state!=='idle'?' warn':'');
+  $('homeKv').innerHTML=`<dt>원점</dt><dd>${esc(JSON.stringify(h.refs||{}))}</dd><dt>남은 축</dt><dd>${esc((h.queue||[]).join(', '))||'–'}</dd>`;
+  const cm=st.current_mm;$('stageKv').innerHTML=`<dt>자세</dt><dd>${esc(st.pose_detail||st.pose||'–')}</dd><dt>X·Y·Z</dt><dd>${cm?`${cm.x} · ${cm.y} · ${cm.z} mm`:'호밍 전'}</dd><dt>범위</dt><dd>${esc(JSON.stringify(st.limit_mm||{}))}</dd><dt>호밍된 축</dt><dd>${esc((st.homed||[]).join(', '))}</dd><dt>거부 누적</dt><dd>${st.rejects??'–'}</dd>`;
+  $('stageDetail').textContent=st.detail||'';
+  const busy=(S.mission||{}).phase==='run';$('manLock').innerHTML=!cm?'<span class="st-warn">호밍 후 사용</span>':busy?'<span class="st-warn">미션 중 잠김</span>':!can()?'<span class="st-warn">S20 에서만</span>':'<span class="st-ok">사용 가능</span>';
+}
+
+/* ---------- 리포트 ---------- */
+let missions=[];
+$('bRepReload').onclick=loadMissions;
+async function loadMissions(){try{const r=await getJ('/missions');missions=r.missions;
+  $('repRows').innerHTML=missions.map((m,i)=>`<tr data-mi="${i}" style="cursor:pointer"><td class="mono">${esc(m.id)}</td><td>${esc((m.summary||{}).finished||'진행 중/비정상 종료')}</td><td>${(m.summary||{}).corners??'–'}</td></tr>`).join('')||'<tr><td colspan="3" class="muted">기록 없음</td></tr>';
+  document.querySelectorAll('[data-mi]').forEach(t=>t.onclick=()=>loadMission(missions[+t.dataset.mi].id));if(missions[0])loadMission(missions[0].id);}catch(e){$('repRows').innerHTML=`<tr><td colspan="3" class="st-bad">${esc(e.message)}</td></tr>`;}}
+async function loadRepMap(id){const cv=$('repCv');try{const M=await getJ('/missions/'+encodeURIComponent(id)+'/map');
+  const W=M.waypoints||[],sp=M.spots||[];const pts=[];W.forEach(w=>pts.push([w[0],w[1]]));sp.forEach(z=>{const w=W[z.wp];if(w)z.pts.forEach(q=>pts.push([w[0]+q[0],w[1]-q[1]]));});
+  if(!pts.length){const f=fitXf(cv,[[0,0],[1000,400]],true,100),c=prepCv(cv,f);c.fillStyle='#7D8995';c.font='14px sans-serif';c.fillText('경로 정보가 없는 미션입니다 (자율 미션이거나 기록 전 버전)',14,28);$('repMapSub').textContent='';return;}
+  const f=fitXf(cv,pts,true,300),c=prepCv(cv,f);gridLines(c,f,100,'#1C2229');gridLines(c,f,500,'#2A323C');
+  c.strokeStyle='rgba(77,163,255,.4)';c.setLineDash([6,5]);c.lineWidth=2;c.beginPath();W.forEach((w,i)=>i?c.lineTo(f.X(w[0]),f.Y(w[1])):c.moveTo(f.X(w[0]),f.Y(w[1])));c.stroke();c.setLineDash([]);
+  const PC={done:'#3CCB7F',failed:'#FF6B63',excluded:'#9AA6B2',skipped:'#9AA6B2',unreach:'#E8EDF2',lowconf:'#5C6672',depth:'#8C6BD8',dup:'#5C6672'};const n={};
+  sp.forEach(z=>{const w=W[z.wp];if(!w)return;z.pts.forEach(q=>{n[q[2]]=(n[q[2]]||0)+1;const x=f.X(w[0]+q[0]),y=f.Y(w[1]-q[1]);c.lineWidth=2;
+    if(q[2]==='unreach'||q[2]==='depth'){c.strokeStyle=PC[q[2]];c.beginPath();c.arc(x,y,5,0,7);c.stroke();}else{c.fillStyle=PC[q[2]]||'#7D8995';c.beginPath();c.arc(x,y,q[2]==='lowconf'||q[2]==='dup'?3:5.5,0,7);c.fill();}});
+    c.fillStyle='#FFC66B';c.font='bold 11px sans-serif';c.fillText(z.corner.replace('corner_','#'),f.X(w[0])+8,f.Y(w[1])-8);});
+  $('repMapSub').textContent=`결속 ${n.done||0} · 실패 ${n.failed||0} · 도달 불가 ${n.unreach||0} · 깊이 밖 ${n.depth||0} · 신뢰도 낮음 ${n.lowconf||0}`;
+  const st=M.stats||{};
+  c.strokeStyle='rgba(242,169,59,.35)';c.lineWidth=1.5;(st.bars_x||[]).forEach(x=>{c.beginPath();c.moveTo(f.X(x),0);c.lineTo(f.X(x),f.h);c.stroke();});
+  c.strokeStyle='rgba(224,91,176,.35)';(st.bars_y||[]).forEach(y=>{c.beginPath();c.moveTo(0,f.Y(y));c.lineTo(f.w,f.Y(y));c.stroke();});
+  renderStats(st);
+}catch(e){$('repMapSub').textContent='배근도를 못 만들었습니다: '+e.message;}}
+let lastStats=null;
+const NOM=['nomX','nomY','nomTol'];
+try{NOM.forEach(k=>{const v=localStorage.getItem('rebar_'+k);if(v!==null)$(k).value=v;});}catch(e){}
+NOM.forEach(k=>$(k).oninput=()=>{try{localStorage.setItem('rebar_'+k,$(k).value);}catch(e){}renderStats(lastStats);});
+function judge(x,nom,tol,all){if(!x||!nom)return'';const v=(all||[]).filter(d=>Math.abs(d-nom)>tol);const dm=x.median-nom;
+  const okc=Math.abs(dm)<=tol&&!v.length;return ` · <span class="${okc?'st-ok':'st-warn'}">설계 ${nom} 대비 ${dm>=0?'+':''}${dm} mm${v.length?`, 허용 밖 ${v.length}/${x.n}`:', 전부 허용 안'}</span>`;}
+function renderStats(st){lastStats=st;const el=$('repStats');if(!st||st.error||!st.crossings){el.innerHTML=st&&st.error?`<span class="st-bad">${esc(st.error)}</span>`:'<span class="muted">교차점 기록이 없는 미션입니다.</span>';return;}
+  const nx=+$('nomX').value||0,ny=+$('nomY').value||0,tol=+$('nomTol').value||20;
+  const b=st.by_state||{},tie=(b.done||0)+(b.failed||0);const sp=x=>x?`<b>${x.median} mm</b> (평균 ${x.mean} ± ${x.sd}, ${x.min}~${x.max}, ${x.n}개 측정)`:'<span class="muted">측정 부족</span>';
+  el.innerHTML=`<dl class="kv"><dt>교차점 (중복 제거)</dt><dd><b>${st.crossings}</b>개 — 결속 ${b.done||0} · 실패 ${b.failed||0} · 결속 불가(범위 밖) ${b.unreach||0}${b.excluded?' · 제외 '+b.excluded:''}${b.skipped?' · 건너뜀 '+b.skipped:''}</dd>
+  <dt>결속 성공률</dt><dd>${tie?Math.round(100*(b.done||0)/tie)+'%':'–'} (시도 ${tie})</dd>
+  <dt>가로근 <span style="color:#F2A93B">┃</span></dt><dd>${(st.bars_x||[]).length}줄 · 간격 ${sp(st.spacing_x)}${judge(st.spacing_x,nx,tol,st.spacing_x&&st.spacing_x.all)}${(st.gaps_x||[]).length?` · <span class="st-warn">큰 틈 ${st.gaps_x.join(', ')} mm (빠진 철근?)</span>`:''}</dd>
+  <dt>세로 줄 <span style="color:#E05BB0">━</span></dt><dd>${(st.bars_y||[]).length}줄 · 간격 ${sp(st.spacing_y)}${judge(st.spacing_y,ny,tol,st.spacing_y&&st.spacing_y.all)}${(st.gaps_y||[]).length?` · <span class="st-warn">큰 틈 ${st.gaps_y.join(', ')} mm</span>`:''}</dd>
+  <dt>철근 기울기</dt><dd>가로근 ${(st.skew_deg||[])[0]}° · 세로 ${(st.skew_deg||[])[1]}°</dd></dl>`;}
+async function loadMission(id){loadRepMap(id);try{const d=await getJ('/missions/'+encodeURIComponent(id));
+  const corners={};(d.files||[]).forEach(f=>{const m=f.match(/^(corner_\d+)\/(color\.png|after\.png)$/);if(m)(corners[m[1]]=corners[m[1]]||{})[m[2]]=f;});
+  const fu=f=>HOST+'/missions/'+encodeURIComponent(id)+'/file?p='+encodeURIComponent(f);
+  $('corners').innerHTML=Object.keys(corners).sort().map(k=>`<div><div class="small">${k}</div><div class="imgs">${corners[k]['color.png']?`<figure><img class="img" loading="lazy" src="${fu(corners[k]['color.png'])}" alt="${k} 결속 전"><figcaption>결속 전 (검출)</figcaption></figure>`:''}${corners[k]['after.png']?`<figure><img class="img" loading="lazy" src="${fu(corners[k]['after.png'])}" alt="${k} 결속 후"><figcaption>결속 후</figcaption></figure>`:'<div class="muted small">결속 후 사진 없음 (save_after 꺼짐)</div>'}</div></div>`).join('')||'<div class="muted small">사진 없음</div>';
+  const pts=((d.mission||{}).last_plan||{}).points||[];$('repPts').innerHTML=pts.map(x=>`<tr><td class="mono">${x.idx}</td><td>${x.pose}</td><td class="${x.state==='완료'?'st-ok':'st-warn'}">${esc(x.state)}</td></tr>`).join('')||'<tr><td colspan="3" class="muted">–</td></tr>';
+  $('repEv').innerHTML=(d.events||[]).slice(-100).reverse().map(e=>`<div>${e.t?new Date(e.t*1000).toTimeString().slice(0,8):''} ${esc(e.topic||'')} ${esc(((e.data||{}).detail)||((e.data||{}).phase)||'')}</div>`).join('')||'–';
+}catch(e){toast('미션을 못 읽었습니다: '+e.message,'bad');}}
+
+addEventListener('resize',()=>{drawWp();drawMap();});
+rWpList();
+})();
+</script>
+</body>
+</html>

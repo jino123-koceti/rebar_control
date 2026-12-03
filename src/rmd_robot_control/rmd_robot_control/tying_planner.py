@@ -71,7 +71,7 @@ import rclpy
 import yaml
 from geometry_msgs.msg import Point
 from rclpy.node import Node
-from std_msgs.msg import Empty, Float32, Int32, String
+from std_msgs.msg import Bool, Empty, Float32, Int32, String
 from rebar_base_interfaces.msg import SafetyState
 from rebar_base_interfaces.msg import RebarGrid
 
@@ -96,6 +96,7 @@ class Plan:
     def as_dict(self):
         return {'idx': self.idx, 'pose': self.pose,
                 'stage_mm': [round(v, 1) for v in self.xyz],
+                'cam_mm': [round(float(v), 1) for v in self.cam],
                 'why': self.why, 'state': self.state,
                 'gun': None if self.gun is None else round(self.gun, 3)}
 
@@ -132,6 +133,13 @@ class TyingPlanner(Node):
         # `/plan/execute` 로 이어 실행하는 흐름에 쓴다.
         self.declare_parameter('plan_only', False)
         self.plan_only = bool(self.get_parameter('plan_only').value)
+        # ⚠ [2026-12-03] 태블릿 UI 의 **검출 확인** 용. 기본 꺼짐.
+        #   `/plan/exclude` (String JSON {"idx":[3,5]}) `planned` 에서 그 점만 뺀다
+        #   `/plan/skip`    (Empty)  `planned` 에서 이 자리 결속을 통째로 건너뛰고
+        #                            검출 자세로 복귀 → `done` (미션은 다음 단계로)
+        #   확인 모드 켜고 끄기는 따로 만들지 않는다 — `plan_only` 를 `_start` 마다
+        #   다시 읽으므로 파라미터를 바꾸면 다음 `tie` 부터 먹는다.
+        self.declare_parameter('ui_ext', False)
         # Z 를 목표에 싣지 않는다 — 시퀀스가 Z 단계를 건너뛰고 XY·자세만 한다.
         # **처음 돌릴 때 이것으로 본다.** 모델 Y 에 +8.3mm 상수 치우침이 남아
         # 있어서(2026-10-04 종단시험 3회), Z 를 내리면 건 끝이 교차점이 아니라
@@ -206,6 +214,10 @@ class TyingPlanner(Node):
         self.pose_pub = self.create_publisher(Int32, '/tying/goal_pose', 10)
         self.goal_pub = self.create_publisher(Point, '/tying/goal', 10)
         self.gun_pub = self.create_publisher(Float32, '/tying/goal_gun', 10)
+        # [2026-12-03] 자리의 마지막 점이면 시퀀스에 "Z 를 z_safe 까지 한 번에 올려라" 를 알린다
+        #   (`tying_sequence.lift_safe_hint`). 기본 꺼짐.
+        self.declare_parameter('lift_safe_last', False)
+        self.lift_pub = self.create_publisher(Bool, '/tying/goal_lift_safe', 10)
         self.abort_pub = self.create_publisher(Empty, '/tying/abort', 10)
         self.status_pub = self.create_publisher(String, '/plan/status', 10)
 
@@ -228,6 +240,10 @@ class TyingPlanner(Node):
                                  lambda m: self._execute(), 10)
         self.create_subscription(Empty, '/plan/abort',
                                  lambda m: self._stop('중단 명령'), 10)
+        self.rejected = []            # 계획에서 빠진 검출과 이유 (UI 표시용)
+        if bool(self.get_parameter('ui_ext').value):
+            self.create_subscription(String, '/plan/exclude', self._on_exclude, 10)
+            self.create_subscription(Empty, '/plan/skip', lambda m: self._skip(), 10)
 
         self.phase = 'idle'           # idle / detect / run / done / failed
         self.plans = []
@@ -659,6 +675,35 @@ class TyingPlanner(Node):
         self.get_logger().info(f'[run] 계획 {len(self.plans)}점 실행')
         self._next()
 
+    def _on_exclude(self, msg):
+        """`planned` 에서 사람이 고른 점을 뺀다. 검출 번호(idx) 기준."""
+        if self.phase != 'planned':
+            return self.get_logger().warning(f'제외 거부 — 계획 확인 단계가 아니다 ({self.phase})')
+        try:
+            want = {int(i) for i in (json.loads(msg.data or '{}').get('idx') or [])}
+        except (ValueError, TypeError, AttributeError):
+            return self.get_logger().warning(f'제외 목록을 못 읽었다: {msg.data!r}')
+        n = 0
+        for p in self.plans:
+            if p.idx in want:
+                p.state, n = '제외(작업자)', n + 1
+            elif p.state == '제외(작업자)':
+                p.state = '대기'              # 목록은 매번 통째로 온다 — 빠진 것은 되살린다
+        self.detail = (f'{len(self.plans) - n}점 실행 예정 (작업자 제외 {n}) — '
+                       f'실행하려면 /plan/execute')
+        self.get_logger().info(f'[planned] {self.detail}')
+        self._publish()
+
+    def _skip(self):
+        """`planned` 에서 이 자리를 통째로 건너뛴다. 복귀해서 `done` 으로 끝낸다."""
+        if self.phase != 'planned':
+            return self.get_logger().warning(f'건너뛰기 거부 — 계획 확인 단계가 아니다 ({self.phase})')
+        for p in self.plans:
+            p.state = '건너뜀(작업자)'
+        self.get_logger().warning(f'[skip] 작업자가 이 자리 {len(self.plans)}점을 건너뜀')
+        self.phase, self.cur = 'run', len(self.plans) - 1
+        self._next()                       # → park → done
+
     # ---- 계획 --------------------------------------------------------------
     def _build(self, dets):
         """도달 가능한 (교차점, 자세) 를 골라 **자세 변경을 최소화**하는 순서로.
@@ -676,12 +721,17 @@ class TyingPlanner(Node):
         """
         reach = []                 # [(검출번호, 카메라좌표, {자세: 스테이지좌표})]
         skipped_depth = []
+        self.rejected = []
         for i, d in enumerate(dets):
             if d.confidence < self.min_conf:
+                self.rejected.append({'idx': i, 'why': f'신뢰도 {d.confidence:.2f}',
+                                      'cam_mm': [round(float(d.x), 1), round(float(d.y), 1), round(float(d.z), 1)]})
                 continue
             # 모델이 외삽하게 두지 않는다 (위 `depth_min_mm` 주석 참고)
             if not (self.depth_lo <= d.depth_mm <= self.depth_hi):
                 skipped_depth.append((i, d.depth_mm))
+                self.rejected.append({'idx': i, 'why': f'깊이 {d.depth_mm:.0f}mm 범위 밖',
+                                      'cam_mm': [round(float(d.x), 1), round(float(d.y), 1), round(float(d.z), 1)]})
                 continue
             cam = (d.x, d.y, d.z)
             ok = {}
@@ -693,6 +743,9 @@ class TyingPlanner(Node):
                     ok[pose] = xyz
             if ok:
                 reach.append((i, cam, ok))
+            else:
+                self.rejected.append({'idx': i, 'why': '어느 자세로도 도달 불가',
+                                      'cam_mm': [round(float(v), 1) for v in cam]})
 
         # ⚠ **조용히 버리지 않는다.** 왜 점이 줄었는지 로그에 남아야 사람이 안다
         #   (이 저장소는 조용한 필터로 여러 번 시간을 잃었다).
@@ -734,6 +787,8 @@ class TyingPlanner(Node):
                 if any(q.pose == pose
                        and np.hypot(*(np.asarray(q.xyz[:2]) - xyz[:2])) < self.dedup
                        for q in out):
+                    self.rejected.append({'idx': idx, 'why': '중복',
+                                          'cam_mm': [round(float(v), 1) for v in cam]})
                     continue        # 같은 자리에 두 번 결속하지 않는다
                 out.append(Plan(idx, pose, [float(v) for v in xyz], cam,
                                 f'{pose_label(pose)} 유지'
@@ -833,6 +888,9 @@ class TyingPlanner(Node):
     # ---- 실행 --------------------------------------------------------------
     def _next(self):
         self.cur += 1
+        while (self.cur < len(self.plans)
+               and self.plans[self.cur].state.startswith('제외')):
+            self.cur += 1                  # 작업자가 뺀 점
         if self.cur >= len(self.plans):
             # 끝났으면 **검출 자세로 돌아간다** — 주행과 이어지기 위해서다
             ok = sum(1 for p in self.plans if p.state == '완료')
@@ -863,6 +921,10 @@ class TyingPlanner(Node):
             if self.seq is None:
                 self.detail = '/tying/status 를 기다린다 — tying_sequence 가 떠 있는가'
                 return
+            if bool(self.get_parameter('lift_safe_last').value):
+                last = not any(not q.state.startswith('제외')
+                               for q in self.plans[self.cur + 1:])
+                self.lift_pub.publish(Bool(data=bool(last)))
             return self._send_seq(p.xyz[0], p.xyz[1], p.pose,
                                   p.xyz[2] if self.send_z else None, gun=p.gun)
         r = self._seq_state()
@@ -892,6 +954,8 @@ class TyingPlanner(Node):
             # Z 가 올라와 있으면 XY 후퇴·yaw 회전은 주행과 겹쳐도 안전하다.
             'z_mm': ((self.seq or {}).get('current_mm') or {}).get('z'),
             'park_ok': getattr(self, 'park_ok', None),
+            'rejected': self.rejected,
+            'plan_only': self.plan_only,
             'detail': self.detail,
         }, ensure_ascii=False)))
 
