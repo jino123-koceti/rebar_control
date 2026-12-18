@@ -250,6 +250,14 @@ class StageNode(Node):
         self.declare_parameter('hybrid_rise_a', 0.25)        # 전류가 이만큼 오르면
         self.declare_parameter('hybrid_samples', 2)          # 2표본 연속이면 충돌
         self.declare_parameter('collide_grace_sec', 0.2)
+        # ⚠⚠ [2026-12-07 시연 테스트] **상승 경로 헛트립 3건 — 위치는 멀쩡했다.**
+        #   z -40/-41/-60mm(결속 깊이 -87~-90, 배근 한참 위)에서 +0.46~0.55A 로
+        #   걸렸는데, 그 순간 Z 는 **60~70mm/s 그대로** 내려가고 있었다 (속도 결손 0).
+        #   기준선이 가속 끝 무렵 확정되고 0.15~0.3초 뒤 운전 전류가 오른 것이다.
+        #   닿았으면 위치가 먼저 늦어진다(`_stalled` 설명). 그래서 직전 속도가 명령의
+        #   이 비율 **이상**이면 상승 경로는 걸지 않는다. 0 = 끔(예전 동작).
+        #   절대 문턱·정체·하이브리드 경로는 그대로다.
+        self.declare_parameter('collide_rise_need_slow', 0.0)
         # 기준선을 '시간' 이 아니라 '전류가 평탄해질 때까지' 쌓는다 (아래 _hit 참고)
         self.declare_parameter('collide_settle_a', 0.15)
         # 위치 표본이 이 시간 안에 안 바뀐 것은 '정체' 가 아니라 '미도착' 이다.
@@ -422,6 +430,7 @@ class StageNode(Node):
         self.hyb_n = int(g('hybrid_samples').value)
         self._hyb_cnt = {}
         self._stall_cnt = {}
+        self._v_ratio = {}       # 축 → (시각, 실제/명령 속도비)
         self._stall_last = {}      # 축 → (시각, mm)
         self._pos_chg = {}         # 축 → (위치값이 **바뀐** 시각, mm)
         self._stall_moved = {}     # 축 → 이번 이동에서 제대로 움직인 적 있나
@@ -1536,7 +1545,14 @@ class StageNode(Node):
             k = min(1.0, dt / max(tau, 1e-3))
             self.base_a[name] = base + (a - base) * k
         # 1) 상승분 — 접촉은 급히 오른다
-        if base is not None and a - base >= rise:
+        if base is not None and a - base >= rise and self._rise_fast(name):
+            # 전류는 올랐지만 위치가 제 속도로 가고 있다 — 접촉이 아니다
+            if self.rise_cnt.get(name, 0) == 0:
+                self.get_logger().info(
+                    f"{name}: 전류 상승 {a - base:+.2f}A 무시 — 속도 정상 "
+                    f"({self._v_ratio[name][1] * 100:.0f}%)", throttle_duration_sec=1.0)
+            self.rise_cnt[name] = 0
+        elif base is not None and a - base >= rise:
             self.rise_cnt[name] = self.rise_cnt.get(name, 0) + 1
             if self.rise_cnt[name] >= self.rise_n:
                 self.hit_why = (f'상승 {a - base:+.2f}A '
@@ -1558,6 +1574,19 @@ class StageNode(Node):
             return True
         return False
 
+    def _rise_fast(self, name):
+        """collide_rise_need_slow: 직전 속도비가 문턱 이상이고 신선하면 참."""
+        try:
+            need = float(self.get_parameter('collide_rise_need_slow').value)
+        except Exception:
+            return False
+        if need <= 0:
+            return False
+        vr = self._v_ratio.get(name)
+        if vr is None or time.time() - vr[0] > 0.2:
+            return False          # 속도를 모르면 예전처럼 전류로 판정한다
+        return vr[1] >= need
+
     def _stalled_armed(self, name, err):
         """`_stalled` 를 **유예를 지난 뒤에만** 부른다 (가속 구간은 원래 느리다)."""
         t_mv = self._arm_t.get(name, 0.0)
@@ -1571,6 +1600,7 @@ class StageNode(Node):
             self._stall_last.pop(name, None)
             self._pos_chg.pop(name, None)
             self._stall_moved[name] = False
+            self._v_ratio.pop(name, None)
             return False
         return self._stalled(name, err)
 
@@ -1634,6 +1664,7 @@ class StageNode(Node):
                 self._stall_cnt[name] = 0
                 return False
         v_act = abs(cur - prev[1]) / dt
+        self._v_ratio[name] = (now, v_act / v_cmd)   # collide_rise_need_slow 용
         # ⚠⚠ [2026-11-06 실측 사고] **한 번이라도 제대로 움직인 뒤에만 판정한다.**
         #   `[move_xy]` 중 Z 를 미리 보내는 블렌드 구간에서 Z 가 **아직 출발하지
         #   않은 것**을 "0mm/s = 정체" 로 보고 헛걸렸다. 그 결과 z -0.6mm 에서

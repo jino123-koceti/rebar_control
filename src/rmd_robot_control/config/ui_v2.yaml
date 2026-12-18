@@ -12,6 +12,7 @@ tying_planner:
   ros__parameters:
     ui_ext: true            # 검출 확인에서 점 제외 · 이 자리 건너뛰기
     lift_safe_last: true    # 자리 마지막 점에 Z 0 까지 상승 알림 (tying_sequence.lift_safe_hint) 2026-12-03
+    carry_tied: true        # 앞 자리 결속점을 주행만큼 옮겨 기억 → 다음 자리 중복 결속 제외 (반경 carry_radius_mm 50) 2026-12-07
 mission_recorder:
   ros__parameters:
     save_after: true
@@ -39,6 +40,7 @@ drive_autonomy_node:
 stage_node:
   ros__parameters:
     fine_yaw_same_pose: true   # 같은 자세 안 건각 미세 조정(대각 결속)은 그 자세 작업영역만 검사 (2026-12-03)
+    collide_rise_need_slow: 0.85   # Z 가 명령 속도 85% 이상으로 내려가는 중이면 전류 상승만으로 충돌 판정 안 함 (공중 헛트립 3건) 2026-12-07
 tying_sequence:
   ros__parameters:
     park_lift_safe: true       # 복귀는 자세가 같아도 z_safe 까지 올림 2026-12-03

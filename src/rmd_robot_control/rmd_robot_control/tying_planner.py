@@ -127,6 +127,19 @@ class TyingPlanner(Node):
         # 교차점이 같은 자리에 두 번 잡히면 두 번 결속하게 된다. 스테이지
         # 좌표로 이만큼 안쪽이면 같은 점으로 본다.
         self.declare_parameter('dedup_mm', 25.0)
+        # ⚠⚠ [2026-12-07 시연 테스트] **주행 전 자리에서 결속한 점을 다시 결속했다.**
+        #   ㅁ경로 400 → 600(전진 200 = 배근 한 칸)에서 400 자리 결속점(카메라
+        #   (-70,-116,517))이 600 자리에서 (-70,-288,613)으로 다시 잡혀 또 결속했다.
+        #   `dedup_mm` 은 **한 프레임 안**만 본다. 그래서 결속 성공점을 카메라 좌표로
+        #   기억하고, 미션 주행 단계가 끝날 때마다 그만큼 옮겨 둔 뒤 다음 자리
+        #   계획에서 반경 안의 점을 뺀다. 실패한 점은 기억하지 않는다 (다음 자리 재시도).
+        #   횡이동은 실제 이동량이 명령과 달라(12/07 +8회전) 기억을 **비운다.**
+        #   새 미션·새 바퀴(완료 단계가 하나도 없을 때)에도 비운다.
+        self.declare_parameter('carry_tied', False)
+        self.declare_parameter('carry_radius_mm', 50.0)
+        # 전진 +1mm 당 고정점이 카메라 좌표에서 움직이는 방향 (12/07 실측 +200mm →
+        #   (+0.8, -172.4, +96.1), 197mm). 부호까지 실측값이다.
+        self.declare_parameter('carry_drive_cam', [0.004, -0.874, 0.487])
         # 계획만 세우고 멈춘다. **실장비에서 먼저 이것으로 본다** — 모델이
         # 어디로 보내려 하는지, 몇 점이 도달 가능한지, 순서가 맞는지를
         # 움직이기 전에 확인해야 한다. 시연에서도 계획을 보여준 뒤
@@ -241,6 +254,9 @@ class TyingPlanner(Node):
         self.create_subscription(Empty, '/plan/abort',
                                  lambda m: self._stop('중단 명령'), 10)
         self.rejected = []            # 계획에서 빠진 검출과 이유 (UI 표시용)
+        self._tied_cam = []           # carry_tied: 앞 자리들에서 결속한 점 (지금 카메라 좌표)
+        self._mis_done = set()        # /mission/status 에서 이미 반영한 완료 단계
+        self.create_subscription(String, '/mission/status', self._on_mission, 10)
         if bool(self.get_parameter('ui_ext').value):
             self.create_subscription(String, '/plan/exclude', self._on_exclude, 10)
             self.create_subscription(Empty, '/plan/skip', lambda m: self._skip(), 10)
@@ -367,6 +383,37 @@ class TyingPlanner(Node):
         self.safety = msg
 
     # ---- 진행 --------------------------------------------------------------
+    def _on_mission(self, msg):
+        """carry_tied: 미션 주행 단계가 끝나면 기억한 결속점을 그만큼 옮긴다."""
+        try:
+            m = json.loads(msg.data)
+            steps = m.get('steps') or []
+        except Exception:
+            return
+        done = {i for i, st in enumerate(steps) if st.get('state') == '완료'}
+        if not done:
+            if self._tied_cam:
+                self.get_logger().info(f'결속 기억 {len(self._tied_cam)}점 비움 (새 미션·새 바퀴)')
+            self._tied_cam, self._mis_done = [], set()
+            return
+        for i in sorted(done - self._mis_done):
+            txt = str(steps[i].get('step', '')).split()
+            if not txt or not self._tied_cam:
+                continue
+            if txt[0] == 'drive' and len(txt) > 1:
+                try:
+                    d = float(txt[1])
+                except ValueError:
+                    continue
+                u = np.asarray(self.get_parameter('carry_drive_cam').value, dtype=float)
+                u = u / max(np.linalg.norm(u), 1e-9)
+                self._tied_cam = [q + d * u for q in self._tied_cam]
+                self.get_logger().info(f'결속 기억 {len(self._tied_cam)}점을 주행 {d:+.0f}mm 만큼 옮김')
+            elif txt[0] == 'lateral':
+                self.get_logger().info(f'횡이동 — 결속 기억 {len(self._tied_cam)}점 비움')
+                self._tied_cam = []
+        self._mis_done = done
+
     def _start(self):
         if self.phase in ('detect', 'run'):
             return self.get_logger().warning(f'이미 진행 중이다 ({self.phase})')
@@ -780,6 +827,8 @@ class TyingPlanner(Node):
         order = self._order_groups(groups, self._here(groups[0][0]) if groups
                                    else np.zeros(2))
         out = []
+        carry_r = (float(self.get_parameter('carry_radius_mm').value)
+                   if bool(self.get_parameter('carry_tied').value) else 0.0)
         for pose, ts in order:
             for idx, cam, ok in ts:
                 # ⚠ `ts` 원소의 셋째는 **자세별 좌표 사전**이다 (좌표가 아니다)
@@ -790,6 +839,12 @@ class TyingPlanner(Node):
                     self.rejected.append({'idx': idx, 'why': '중복',
                                           'cam_mm': [round(float(v), 1) for v in cam]})
                     continue        # 같은 자리에 두 번 결속하지 않는다
+                if carry_r > 0 and any(
+                        np.linalg.norm(np.asarray(cam, dtype=float)[:3] - q) < carry_r
+                        for q in self._tied_cam):
+                    self.rejected.append({'idx': idx, 'why': '이미 결속 (앞 자리)',
+                                          'cam_mm': [round(float(v), 1) for v in cam]})
+                    continue
                 out.append(Plan(idx, pose, [float(v) for v in xyz], cam,
                                 f'{pose_label(pose)} 유지'
                                 if out and out[-1].pose == pose
@@ -934,6 +989,8 @@ class TyingPlanner(Node):
             return self._next()
         if r == 'done':
             p.state = '완료'
+            if bool(self.get_parameter('carry_tied').value):
+                self._tied_cam.append(np.asarray(p.cam, dtype=float)[:3].copy())
             return self._next()
         if r == 'failed':
             p.state = f"실패: {(self.seq or {}).get('detail', '')}"
