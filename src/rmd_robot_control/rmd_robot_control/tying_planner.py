@@ -140,6 +140,15 @@ class TyingPlanner(Node):
         # 전진 +1mm 당 고정점이 카메라 좌표에서 움직이는 방향 (12/07 실측 +200mm →
         #   (+0.8, -172.4, +96.1), 197mm). 부호까지 실측값이다.
         self.declare_parameter('carry_drive_cam', [0.004, -0.874, 0.487])
+        # [2026-12-18 ㄹ 경로] 횡이동 뒤에도 기억을 옮겨서 유지한다 (기본 꺼짐 = 전처럼 비움).
+        #   ㄹ 은 줄이 겹쳐서, 비우면 횡이동 직후 자리가 옆 줄 결속점을 다시 묶는다
+        #   (9자리 29회 결속 중 7회가 중복으로 보였다). 횡이동량은 사용자가 1회전 = 50mm 로 실측.
+        #   방향: 카메라 x+ = 로봇 왼쪽(ui_bridge._crossings 주석, 12/03 확인)이므로 왼쪽(+)으로
+        #   1mm 가면 고정점은 카메라 x 로 -1mm. ⚠ 이 벡터는 **실측이 아니다** — 배근 간격(약 200)
+        #   과 이동량(200)이 같아 기록으로는 부호·크기를 못 가렸다. 틀리면 안 묶은 점을 건너뛴다.
+        self.declare_parameter('carry_lateral', False)
+        self.declare_parameter('carry_lateral_cam', [-1.0, 0.0, 0.0])
+        self.declare_parameter('carry_lateral_mm_per_turn', 50.0)
         # 계획만 세우고 멈춘다. **실장비에서 먼저 이것으로 본다** — 모델이
         # 어디로 보내려 하는지, 몇 점이 도달 가능한지, 순서가 맞는지를
         # 움직이기 전에 확인해야 한다. 시연에서도 계획을 보여준 뒤
@@ -391,11 +400,20 @@ class TyingPlanner(Node):
         except Exception:
             return
         done = {i for i, st in enumerate(steps) if st.get('state') == '완료'}
+        phase = m.get('phase')
         if not done:
-            if self._tied_cam:
-                self.get_logger().info(f'결속 기억 {len(self._tied_cam)}점 비움 (새 미션·새 바퀴)')
-            self._tied_cam, self._mis_done = [], set()
+            # ⚠ [2026-12-18] **바뀌는 순간에만** 비운다. 전에는 완료 단계가 없는 동안 내내
+            #   비워서, 첫 자리에서 묶은 점이 미션 상태가 올 때마다 지워졌다 — 5점을 묶고
+            #   1점만 넘어갔다 (mission_20261218_151046). 새 바퀴 = 완료가 있다가 없어짐,
+            #   새 미션 = phase 가 run 으로 들어옴.
+            fresh = bool(self._mis_done) or (phase == 'run' and getattr(self, '_mis_phase', None) != 'run')
+            self._mis_phase = phase
+            if fresh:
+                if self._tied_cam:
+                    self.get_logger().info(f'결속 기억 {len(self._tied_cam)}점 비움 (새 미션·새 바퀴)')
+                self._tied_cam, self._mis_done = [], set()
             return
+        self._mis_phase = phase
         for i in sorted(done - self._mis_done):
             txt = str(steps[i].get('step', '')).split()
             if not txt or not self._tied_cam:
@@ -410,8 +428,21 @@ class TyingPlanner(Node):
                 self._tied_cam = [q + d * u for q in self._tied_cam]
                 self.get_logger().info(f'결속 기억 {len(self._tied_cam)}점을 주행 {d:+.0f}mm 만큼 옮김')
             elif txt[0] == 'lateral':
-                self.get_logger().info(f'횡이동 — 결속 기억 {len(self._tied_cam)}점 비움')
-                self._tied_cam = []
+                turns = None
+                if bool(self.get_parameter('carry_lateral').value) and len(txt) > 1:
+                    try:
+                        turns = float(txt[1])
+                    except ValueError:
+                        turns = None
+                if turns is None:
+                    self.get_logger().info(f'횡이동 — 결속 기억 {len(self._tied_cam)}점 비움')
+                    self._tied_cam = []
+                else:
+                    u = np.asarray(self.get_parameter('carry_lateral_cam').value, dtype=float)
+                    u = u / max(np.linalg.norm(u), 1e-9)
+                    d = turns * float(self.get_parameter('carry_lateral_mm_per_turn').value)
+                    self._tied_cam = [q + d * u for q in self._tied_cam]
+                    self.get_logger().info(f'결속 기억 {len(self._tied_cam)}점을 횡이동 {d:+.0f}mm 만큼 옮김')
         self._mis_done = done
 
     def _start(self):
@@ -691,8 +722,19 @@ class TyingPlanner(Node):
         self.plans = self._build(self.grid.detections)
         self._apply_diag()
         if not self.plans:
-            return self._fail(
-                f'검출 {len(self.grid.detections)}개 중 도달 가능한 점이 없다')
+            # [2026-12-18] **묶을 점이 없는 자리는 실패가 아니다 — 다음 웨이포인트로 넘어간다.**
+            #   (사용자 결정) 전에는 여기서 실패를 내서 미션이 통째로 중단됐다. carry_lateral 로
+            #   횡이동 뒤에도 기억이 남자 ㄹ 둘째 줄에서 닿는 2점이 모두 '이미 결속' 으로 빠져
+            #   계획이 0점이 됐다 (mission_20261218_154057). 닿는 점이 아예 없는 자리도 같다.
+            #   작업자 건너뛰기(`_skip`)와 같은 길로 끝낸다 — 복귀(park) → done.
+            #   ⚠ 검출 자체가 무효인 경우(위의 두 `_fail`)는 그대로 실패다.
+            n_dup = sum(1 for r in self.rejected
+                        if str(r.get('why', '')).startswith('이미 결속'))
+            self.get_logger().warning(
+                f'[plan] 이 자리는 묶을 점이 없다 — 검출 {len(self.grid.detections)}개 중 '
+                f'이미 결속 {n_dup}, 나머지는 도달 불가·제외. 건너뛴다')
+            self.phase, self.cur = 'run', -1
+            return self._next()                # → park → done
         self.cur = -1
         self.detail = f'{len(self.plans)}점 계획'
         turns = sum(1 for a, b in zip(self.plans, self.plans[1:])

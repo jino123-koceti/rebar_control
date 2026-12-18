@@ -130,6 +130,7 @@ BAG_STATE = [t for _, t in STATUS_TOPICS] + [
     '/mission/start', '/mission/abort', '/homing_cmd',
     # 실내측위 원시값 — 비컨↔작업 좌표 정렬(짧은 ㅁ 주행)을 백 하나로 풀 수 있게 (2026-12-03)
     '/hedgehog_pos_ang', '/beacons_pos_addressed',
+    '/uwb/pose', '/uwb/state',            # UWB(DWM1001) — 2026-12-18
 ]
 
 # S19 에서도(=모니터링만일 때도) 받는 명령. 장비를 움직이지 않는 것만
@@ -172,6 +173,10 @@ class Bridge(Node):
         dp('lock_timeout_sec', 10.0)
         dp('stop_extended', False)
         dp('v2_cmds', False)
+        # 비컨 직사각형 작업영역 — [원점, X축, Y축] 비컨 주소 (2026-12-18)
+        dp('mm_area_beacons', [52, 9, 25])
+        dp('uwb_area_anchors', ['3202', '27CC', '1057'])
+        dp('beacon_source', 'auto')         # 화면 기본 선택: auto|marvelmind|uwb
         dp('missions_root', '')              # '' = ~/ros2_ws/src/rebar_control/data/missions
         dp('bags_root', '')                  # '' = ~/ros2_ws/bags
         dp('bag_min_free_gb', 20.0)
@@ -342,6 +347,19 @@ class Bridge(Node):
             self.create_subscription(HedgePositionAngle, '/hedgehog_pos_ang', self._on_hedge, 10)
         except ImportError:
             self.get_logger().warning('marvelmind_ros2_msgs 를 못 불러왔다 — 비컨 표시가 빠진다')
+        # UWB(DWM1001) — uwb_bridge 가 내는 상태 한 덩어리 (UWB 좌표, m). 2026-12-18
+        self._uwb = None              # 마지막 /uwb/state (dict) + 't'
+        self._uwb_trail = []
+        self._mm_area = [int(v) for v in g('mm_area_beacons')]
+        self._uwb_area = [str(v).upper() for v in g('uwb_area_anchors')]
+        self._bsrc = str(g('beacon_source') or 'auto')
+        self.create_subscription(String, '/uwb/state', self._on_uwb, 10)
+        # 비컨 궤적을 1초마다 파일에 남긴다 — 리포트가 미션 구간만 잘라 그린다.
+        #   화면 궤적은 2분치뿐이고 rosbag 은 늘 켜져 있지 않아서 따로 둔다. 하루 한 파일.
+        self._trk_dir = os.path.join(os.path.dirname(self.missions_root), 'beacon_track')
+        self._trk_f = None            # (날짜, 파일)
+        self._trk_area = None         # 마지막으로 적은 사각 (바뀔 때만 다시 적는다)
+        self.create_timer(1.0, self._trk_tick)
         self._deck_on = None          # safety_node use_deck_edge (10초마다 묻는다)
         # 주행 카메라 (ZED 전·후방) 켜기·끄기 — 2026-12-03. 데크끝 판정(deck_edge)이 ZED 영상을
         #   받을 때 CPU 7코어를 쓴다. 시연에서는 꺼서 여유를 둔다. 켜기는 브리지가
@@ -613,6 +631,140 @@ class Bridge(Node):
     def _on_beacon(self, m):
         self._beacons[int(m.address)] = (round(m.x_m, 3), round(m.y_m, 3), round(m.z_m, 3), time.time())
 
+    def _beacon_now(self):
+        """지금 살아 있는 측위 수단 하나. (이름, x, y, 사각 꼭지점) 또는 None. UWB 우선."""
+        now = time.time()
+        u = self._uwb
+        if u and u.get('ok') and u.get('tag') and now - u['t'] < 2:
+            an = {str(a['addr']).upper(): a for a in (u.get('anchors') or [])}
+            ar = _rect_area(*[(k, (an[k]['x'], an[k]['y'])) if k in an else None
+                              for k in self._uwb_area[:3]], (u['tag']['x'], u['tag']['y']))
+            return 'uwb', u['tag']['x'], u['tag']['y'], ar
+        h = self._hedge
+        if h and h.get('ok') and now - h['t'] < 2:
+            bm = self._beacons
+            ar = _rect_area(*[(a, bm[a][:2]) if a in bm else None for a in self._mm_area[:3]],
+                            (h['x'], h['y']))
+            return 'marvelmind', h['x'], h['y'], ar
+        return None
+
+    def _trk_tick(self):
+        b = self._beacon_now()
+        if b is None:
+            return
+        src, x, y, ar = b
+        now = time.time()
+        day = time.strftime('%Y%m%d', time.localtime(now))
+        try:
+            if self._trk_f is None or self._trk_f[0] != day:
+                if self._trk_f:
+                    self._trk_f[1].close()
+                os.makedirs(self._trk_dir, exist_ok=True)
+                self._trk_f = (day, open(os.path.join(self._trk_dir, day + '.jsonl'), 'a',
+                                         encoding='utf-8', buffering=1))
+                self._trk_area = None
+            f = self._trk_f[1]
+            key = (src, ar and ar['corners'])
+            if ar and key != self._trk_area:
+                f.write(json.dumps({'t': round(now, 1), 'src': src, 'area': ar['corners']}) + '\n')
+                self._trk_area = key
+            f.write(json.dumps({'t': round(now, 1), 'src': src, 'x': round(x, 3), 'y': round(y, 3),
+                                'in': None if not ar else ar['inside']}) + '\n')
+        except OSError as e:
+            self.get_logger().warning(f'비컨 궤적을 못 적었다: {e}', throttle_duration_sec=60)
+
+    def _track_between(self, t0, t1, cap=600):
+        """[t0, t1] 구간의 비컨 궤적. {src, pts:[[x,y,in]], area, n} 또는 None."""
+        if not (t0 and t1) or not os.path.isdir(self._trk_dir):
+            return None
+        pts, area, src = [], None, None
+        days = sorted({time.strftime('%Y%m%d', time.localtime(t)) for t in (t0, t1)})
+        for day in days:
+            p = os.path.join(self._trk_dir, day + '.jsonl')
+            if not os.path.isfile(p):
+                continue
+            with open(p, encoding='utf-8') as f:
+                for ln in f:
+                    try:
+                        d = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if d['t'] > t1 + 5:
+                        break
+                    if 'area' in d:
+                        area = d['area']
+                    elif d['t'] >= t0 - 5:
+                        pts.append([d['x'], d['y'], d.get('in')])
+                        src = d.get('src')
+        if not pts:
+            return None
+        n = len(pts)
+        n_out = sum(1 for q in pts if q[2] is False)
+        step = max(1, n // cap)
+        return {'src': src, 'area': area, 'n': n, 'n_out': n_out, 'pts': pts[::step] + [pts[-1]]}
+
+    def _mission_report(self, d, mid, mission, t0, t1):
+        """리포트 머리말·자리별 표에 쓸 값. 파일에 있는 것만 센다 — 추정하지 않는다."""
+        ms = (mission or {}).get('mission') or {}
+        pf = ms.get('path_file') or ''
+        name = ms.get('path_name') or (os.path.basename(pf)[:-4] if pf.endswith('.txt') else '')
+        rep = {'t0': t0, 't1': t1, 'dur_s': round(t1 - t0, 1) if (t0 and t1) else None,
+               'path': (name[3:] if name.startswith('ui_') else name) or None,
+               'steps': ms.get('total'), 'laps': ms.get('laps'), 'spots': []}
+        tot = {'tie': 0, 'done': 0, 'unreach': 0, 'lowconf': 0, 'dup': 0, 'depth': 0, 'other': 0}
+        first = None    # 첫 자리 meta.json 의 미션 상태 — mission.json 에는 경로 이름이 없다
+        for c in sorted(x for x in os.listdir(d) if x.startswith('corner_')):
+            row = {'corner': c, 't': None, 't_after': None, 'points': None, 'rej': {}}
+            try:
+                meta = json.load(open(os.path.join(d, c, 'meta.json'), encoding='utf-8'))
+                row['t'] = meta.get('t')
+                first = first or (meta.get('mission') or {})
+            except (OSError, ValueError):
+                pass
+            try:
+                a = json.load(open(os.path.join(d, c, 'after_meta.json'), encoding='utf-8'))
+            except (OSError, ValueError):
+                a = None
+            if a is not None:
+                row['t_after'] = a.get('t')
+                row['points'] = [{'idx': q.get('idx'), 'pose': q.get('pose'),
+                                  'ok': q.get('state') == '완료', 'state': str(q.get('state') or '')[:40]}
+                                 for q in (a.get('points') or [])]
+                tot['tie'] += len(row['points'])
+                tot['done'] += sum(1 for q in row['points'] if q['ok'])
+                for q in (a.get('rejected') or []):
+                    w = str(q.get('why') or '')
+                    k = ('unreach' if '도달 불가' in w else 'lowconf' if '신뢰도' in w
+                         else 'dup' if '이미 결속' in w else 'depth' if '깊이' in w else 'other')
+                    row['rej'][k] = row['rej'].get(k, 0) + 1
+                    tot[k] += 1
+            rep['spots'].append(row)
+        rep['tot'] = tot
+        if first and not rep['path']:
+            pf = first.get('path_file') or ''
+            name = first.get('path_name') or (os.path.basename(pf)[:-4] if pf.endswith('.txt') else '')
+            rep['path'] = (name[3:] if name.startswith('ui_') else name) or None
+        st = ms.get('steps') or []
+        rep['steps'] = rep['steps'] or (first or {}).get('total') or (len(st) or None)
+        rep['steps_done'] = sum(1 for s in st if s.get('state') == '완료') if st else None
+        rep['detail'] = ms.get('detail')
+        # 서로 다른 교차점 수는 화면이 /missions/<id>/map 의 stats 에서 가져온다 (같은 계산을 두 번 안 한다)
+        rep['track'] = self._track_between(t0, t1)
+        return rep
+
+    def _on_uwb(self, m):
+        try:
+            d = json.loads(m.data)
+        except ValueError:
+            return
+        now = time.time()
+        d['t'] = now
+        self._uwb = d
+        tg = d.get('tag')
+        if d.get('ok') and tg and (not self._uwb_trail or now - self._uwb_trail[-1][2] > 0.5):
+            self._uwb_trail.append((tg['x'], tg['y'], now))
+            self._uwb_trail = self._uwb_trail[-240:]
+
     def _on_hedge(self, m):
         ok = not (int(m.flags) & 1)           # 비트0 = 좌표 사용 불가 (marvelmind_bridge 주석)
         now = time.time()
@@ -786,6 +938,36 @@ class Bridge(Node):
                 'bad_frac': round(h['n_bad'] / max(1, h['n']), 3)},
             'trail': [[p[0], p[1]] for p in self._hedge_trail[-120:]],
         }
+        # 직사각형 작업영역 (원점·X·Y 비컨) — 비컨 좌표 그대로. 2026-12-18
+        bm = self._beacons
+        out['beacons']['area'] = _rect_area(
+            *[(a, bm[a][:2]) if a in bm else None for a in self._mm_area[:3]],
+            (h['x'], h['y']) if h and h.get('ok') and now - h['t'] < 2 else None)
+        u = self._uwb
+        if u is None:
+            out['uwb'] = None
+        else:
+            age = round(now - u['t'] + (u.get('age_s') or 0.0), 2) if u.get('age_s') is not None else None
+            live = bool(u.get('ok')) and now - u['t'] < 2
+            tg = u.get('tag')
+            an = {str(a['addr']).upper(): a for a in (u.get('anchors') or [])}
+            nn = (u.get('n_ok') or 0) + (u.get('n_dropped') or 0)
+            out['uwb'] = {
+                'stationary': [{'addr': k, 'x': a['x'], 'y': a['y'], 'z': a['z'],
+                                'age': round(a.get('age', 0) + now - u['t'], 1)}
+                               for k, a in sorted(an.items())],
+                'hedge': None if not tg else {
+                    'addr': '무버', 'x': tg['x'], 'y': tg['y'], 'angle': 0.0, 'flags': 0,
+                    'ok': live, 'age': age if age is not None else 999,
+                    'hz': u.get('rate_hz') or 0, 'qf': u.get('qf'),
+                    'bad_frac': round((u.get('n_dropped') or 0) / max(1, nn), 3)},
+                'trail': [[p[0], p[1]] for p in self._uwb_trail[-120:]],
+                'status': {k: u.get(k) for k in ('ok', 'rate_hz', 'n_dropped', 'port_ok', 'err', 'qf')},
+                'area': _rect_area(
+                    *[(k, (an[k]['x'], an[k]['y'])) if k in an else None for k in self._uwb_area[:3]],
+                    (tg['x'], tg['y']) if tg and live else None),
+            }
+        out['beacon_source'] = self._bsrc
         return out
 
     # ---- 권한·잠금 -------------------------------------------------------
@@ -1279,9 +1461,17 @@ class Bridge(Node):
             with open(mj, encoding='utf-8') as f:
                 out['mission'] = json.load(f)
         ev = os.path.join(d, 'events.jsonl')
+        t0 = t1 = None
         if os.path.isfile(ev):
             with open(ev, encoding='utf-8') as f:
-                lines = f.readlines()[-500:]
+                lines = f.readlines()
+            for ln, key in ((lines[:1], 't0'), (lines[-1:], 't1')):
+                try:
+                    v = float(json.loads(ln[0])['t'])
+                    t0, t1 = (v, t1) if key == 't0' else (t0, v)
+                except (IndexError, KeyError, TypeError, ValueError):
+                    pass
+            lines = lines[-500:]
             out['events'] = []
             for ln in lines:
                 try:
@@ -1292,6 +1482,10 @@ class Bridge(Node):
             for fn in files:
                 out['files'].append(os.path.relpath(os.path.join(base, fn), d))
         out['files'].sort()
+        try:
+            out['report'] = self._mission_report(d, mid, out.get('mission'), t0, t1)
+        except Exception as e:
+            out['report'] = {'error': f'{type(e).__name__}: {e}'}
         return out
 
     def mission_map(self, mid):
@@ -1490,6 +1684,43 @@ class Bridge(Node):
         return data
 
 
+def _rect_area(o, x, y, p=None):
+    """원점·X·Y 비컨으로 직사각형 작업영역을 만든다 (비컨 좌표, m). 2026-12-18
+
+    X축 = 원점→X 비컨. 길이 = 그 거리. Y 쪽 길이 = Y 비컨까지의 **수직 거리**
+    (Y 비컨이 정확히 직각에 안 놓여도 사각은 직각이다 — 어긋난 각은 `skew_deg`).
+    각 인자는 `(주소, (x, y))` 또는 None. 셋 중 하나라도 없으면 None.
+    `p` = 장비 위치 — 있으면 `inside` 와 사각 안 좌표 `uv`(m) 를 같이 준다.
+    """
+    if not (o and x and y):
+        return None
+    (oa, (ox, oy)), (xa, (xx, xy)), (ya, (yx, yy)) = o, x, y
+    lx = math.hypot(xx - ox, xy - oy)
+    if lx < 1e-6:
+        return None
+    ex = ((xx - ox) / lx, (xy - oy) / lx)
+    ey = (-ex[1], ex[0])
+    ly = (yx - ox) * ey[0] + (yy - oy) * ey[1]
+    if ly < 0:
+        ey, ly = (-ey[0], -ey[1]), -ly
+    if ly < 1e-6:
+        return None
+    along = (yx - ox) * ex[0] + (yy - oy) * ex[1]
+    c = [(ox, oy), (ox + lx * ex[0], oy + lx * ex[1]),
+         (ox + lx * ex[0] + ly * ey[0], oy + lx * ex[1] + ly * ey[1]),
+         (ox + ly * ey[0], oy + ly * ey[1])]
+    out = {'corners': [[round(a, 3), round(b, 3)] for a, b in c],
+           'lx': round(lx, 3), 'ly': round(ly, 3),
+           'skew_deg': round(math.degrees(math.atan2(along, ly)), 1),
+           'origin': oa, 'x': xa, 'y': ya, 'inside': None, 'uv': None}
+    if p is not None:
+        pu = (p[0] - ox) * ex[0] + (p[1] - oy) * ex[1]
+        pv = (p[0] - ox) * ey[0] + (p[1] - oy) * ey[1]
+        out['uv'] = [round(pu, 3), round(pv, 3)]
+        out['inside'] = bool(0.0 <= pu <= lx and 0.0 <= pv <= ly)
+    return out
+
+
 def _path_steps(pf):
     """navigator 경로 파일 → (웨이포인트 [[x,y,결속]], 단계→웨이포인트 번호). navigator._from_path 와 같은 규칙."""
     wps = []
@@ -1601,6 +1832,8 @@ def _rebar_stats(spots, wps, merge_mm=45.0, line_tol=45.0):
         if not v:
             return None
         v = sorted(v)
+        med = v[len(v) // 2]
+        v = [x for x in v if x <= 1.6 * med] or v   # 2026-12-18 — 393mm(한 줄 건너뜀)가 범위에 섞였다
         m = sum(v) / len(v)
         return {'n': len(v), 'median': round(v[len(v) // 2]), 'mean': round(m, 1), 'min': round(v[0]),
                 'max': round(v[-1]), 'sd': round((sum((x - m) ** 2 for x in v) / len(v)) ** 0.5, 1),

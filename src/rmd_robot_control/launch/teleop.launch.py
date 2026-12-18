@@ -1033,7 +1033,16 @@ def generate_launch_description():
              parameters=_ui_v2_p, respawn=True, respawn_delay=3.0),
     ] if bool(_ui_launch.get('use_marvelmind', False)) else []
 
-    return LaunchDescription(zed + marvelmind + args + [
+    # ── 실내측위 (UWB · DWM1001) ─────────────────────────────────────────
+    # 앵커 3개(원점·X·Y) + 무버(태그)를 장비 USB 에. Marvelmind 와 같이 떠도 된다 —
+    # 화면(작업영역 탭)에서 고른다. ui_v2.yaml 의 launch.use_uwb 로 켠다. 2026-12-18
+    uwb = [
+        Node(package='rmd_robot_control', executable='uwb_bridge',
+             name='uwb_bridge', output='screen',
+             parameters=_ui_v2_p, respawn=True, respawn_delay=3.0),
+    ] if bool(_ui_launch.get('use_uwb', False)) else []
+
+    return LaunchDescription(zed + marvelmind + uwb + args + [
         LogInfo(msg=['리모콘 조작 구성 기동 — 안전 차단: ', use_safety,
                      ' / 호밍은 자동으로 돌지 않는다 (/homing_cmd 로 시작)']),
         motor, lateral, remote_bridge, remote_teleop, ezi_io, safety, mode_arbiter,

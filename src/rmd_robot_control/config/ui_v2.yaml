@@ -12,6 +12,7 @@ tying_planner:
   ros__parameters:
     ui_ext: true            # 검출 확인에서 점 제외 · 이 자리 건너뛰기
     lift_safe_last: true    # 자리 마지막 점에 Z 0 까지 상승 알림 (tying_sequence.lift_safe_hint) 2026-12-03
+    carry_lateral: true     # 횡이동 뒤에도 결속 기억을 옮겨 유지 (ㄹ 경로 중복 결속 7/29 회). 끄면 전처럼 비움 2026-12-18
     carry_tied: true        # 앞 자리 결속점을 주행만큼 옮겨 기억 → 다음 자리 중복 결속 제외 (반경 carry_radius_mm 50) 2026-12-07
 mission_recorder:
   ros__parameters:
@@ -52,6 +53,7 @@ launch:                      # 런치 단위 스위치 (teleop.launch.py 가 읽
   ros__parameters:
     use_zed: false
     use_marvelmind: true     # 실내측위 드라이버 + marvelmind_bridge (hedge 는 장비 USB, 모뎀은 노트북) 2026-12-03
+    use_uwb: true            # UWB(DWM1001) 무버 → uwb_bridge. 작업영역 탭에서 Marvelmind/UWB 를 고른다 2026-12-18
 safety_node:
   ros__parameters:
     use_deck_edge: false     # false = 시연(테스트베드) 모드, true = 현장. 태블릿 모니터링 탭에서 바꾸면 여기도 저장된다

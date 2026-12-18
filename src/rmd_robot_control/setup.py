@@ -66,6 +66,9 @@ setup(
             # 쓰면 '맵 원점으로 순간이동' 이 된다 — 끊김을 감시해 작업
             # 좌표(mm)로 바꿔 넘긴다. 포즈 보정은 하지 않는다.
             'marvelmind_bridge = rmd_robot_control.marvelmind_bridge:main',
+            # L5 — UWB(DWM1001) 측위 브릿지. 무버 시리얼 셸(apg·la)을 읽어
+            # /uwb/state·/uwb/pose 로 낸다. Marvelmind 의 대체 수단 (2026-12-18).
+            'uwb_bridge = rmd_robot_control.uwb_bridge:main',
         ],
     },
 )
