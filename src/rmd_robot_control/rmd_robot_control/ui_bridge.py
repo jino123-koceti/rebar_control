@@ -842,9 +842,33 @@ class Bridge(Node):
                     self._deck_on = bool(v[0].bool_value) if v and v[0].type == 1 else True
                 except Exception:
                     self._deck_on = None
+                    return
+                self._sync_deck_node()
             fut.add_done_callback(done)
         except Exception:
             self._deck_on = None
+
+    def _sync_deck_node(self):
+        """판정 노드 enabled 가 safety 의 use_deck_edge 와 다르면 맞춘다 (기다리지 않는다).
+        판정 노드는 respawn 되면 기본값(True)으로 뜨므로, 시연 모드에서 죽었다 살아나도 10초 안에 다시 쉰다."""
+        want = self._deck_on
+        st = self._raw.get('deck_edge') or {}
+        if want is None or 'enabled' not in st or bool(st['enabled']) == want:
+            return
+        try:
+            from rcl_interfaces.srv import SetParameters
+            from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType
+            cli = self._param_cli.get('deck_edge_node')
+            if cli is None:
+                cli = self._param_cli['deck_edge_node'] = self.create_client(
+                    SetParameters, '/deck_edge_node/set_parameters')
+            if not cli.service_is_ready():
+                return
+            cli.call_async(SetParameters.Request(parameters=[Parameter(
+                name='enabled', value=ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=want))]))
+            self.get_logger().info(f"데크끝 판정 노드 enabled → {want} (safety 와 맞춤)")
+        except Exception as e:
+            self.get_logger().warning(f'판정 노드 맞춤 실패: {e}')
 
     def _sys_poll(self):
         s = {}
@@ -926,6 +950,8 @@ class Bridge(Node):
                     pass
         out['lateral_mm_per_turn'] = MM_PER_TURN
         out['deck_edge_enabled'] = self._deck_on
+        _de = self._raw.get('deck_edge') or {}
+        out['deck_node_enabled'] = _de.get('enabled') if 'enabled' in _de else None
         out['zed_running'] = self._zed_on
         h = self._hedge
         out['beacons'] = {
@@ -1097,10 +1123,18 @@ class Bridge(Node):
             self._set_bool_param('safety_node', 'use_deck_edge', on)
             self._deck_on, self._deck_q = on, time.time()
             note = self._persist_yaml('safety_node', 'use_deck_edge', on)
-            # 데크 끝 판정은 ZED 영상으로 돈다 — 끄면 주행 카메라도 같이 끄고(판정 노드 CPU 7코어
-            #   절약), 켜면 같이 켠다. 켜는 동안(30초~1분) 판정 입력이 없어 '입력 두절' 로 서 있다.
-            self._zed_set(on)
-            note += self._persist_yaml('launch', 'use_zed', on)
+            # [2026-12-20] 판정 노드(deck_edge_node)의 enabled 를 켜고 끈다. 끄면 추론을 쉬어
+            #   CPU 를 아끼고, **카메라는 그대로 둔다** (rosbag 에 주행 카메라를 남기려고 — 사용자 요청).
+            #   켤 때는 판정에 ZED 가 필요하므로 꺼져 있으면 같이 켠다 (30초~1분 '입력 두절').
+            #   예전(12-03~12-18)에는 판정 끄기 = ZED 끄기였다.
+            try:
+                self._set_bool_param('deck_edge_node', 'enabled', on)
+            except Reject as e:
+                note += f' · 판정 노드 설정 실패({e}) — 10초 안에 다시 맞춘다'
+            if on and not self._zed_pids():
+                self._zed_set(True)
+                note += self._persist_yaml('launch', 'use_zed', True)
+                note += ' · 주행 카메라도 켬'
             self.get_logger().warning(f"데크끝 차단 {'켬' if on else '끔 (시연 모드)'} — UI 에서{note}")
         elif what == 'zed':
             self._need_v2()
@@ -1109,6 +1143,8 @@ class Bridge(Node):
                 raise Reject('on 은 true|false', 400)
             if (self._raw.get('mission') or {}).get('phase') == 'run' and not on:
                 raise Reject('미션 중에는 주행 카메라를 끄지 않는다 — 끝난 뒤에')
+            if not on and self._deck_on:
+                raise Reject('데크 끝 판정이 켜져 있다 — 판정을 먼저 끄세요 (켜진 채 카메라를 끄면 입력 두절로 주행이 멈춘다)')
             self._zed_set(on)
             note = self._persist_yaml('launch', 'use_zed', on)
             self.get_logger().warning(f"주행 카메라 {'켬' if on else '끔'} — UI 에서{note}")

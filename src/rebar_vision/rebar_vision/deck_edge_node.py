@@ -159,6 +159,11 @@ class DeckEdgeNode(Node):
         self.declare_parameter('stop_mm', 300.0)        # 이하이면 그 방향 차단
         self.declare_parameter('slow_mm', 700.0)        # 이하이면 감속 권고
         self.declare_parameter('use_rebar_frac', True)  # 2차년도 GO/SLOW/STOP 병행
+        # [2026-12-20] 판정 켜기/끄기 (런타임). 끄면 추론을 쉬고(CPU 절약) 막음·감속을
+        #   내지 않는다. 카메라는 건드리지 않는다 — 주행 카메라는 rosbag 용으로 따로 켠다.
+        #   ui_bridge 가 safety_node 의 use_deck_edge 와 맞춘다 (respawn 뒤에도 10초 안에).
+        #   기본 True = 이 기능이 없던 때와 같다.
+        self.declare_parameter('enabled', True)
 
         w = str(g('weights').value)
         if not os.path.isabs(w):
@@ -185,6 +190,9 @@ class DeckEdgeNode(Node):
         n_med = int(g('median_frames').value)
         self.max_img_age = float(
             self.declare_parameter('max_img_age_s', 5.0).value)
+        self._subs = []               # 영상 구독 — 판정을 끄면 전부 내린다 (2026-12-20)
+        self._wired = True
+        self._g = g
         self.sides = {'forward': Side('forward', n_med),
                       'backward': Side('backward', n_med)}
         for key, ns in (('forward', str(g('front_ns').value)),
@@ -195,14 +203,9 @@ class DeckEdgeNode(Node):
         #   거리(corridor)는 주행 방향에만 의미가 있다.
         self.lat = {}
         if bool(g('use_sides').value):
-            s = str(g('side_rgb_sub').value)
-            for key, ns in (('left', str(g('left_ns').value)),
-                            ('right', str(g('right_ns').value))):
+            for key in ('left', 'right'):
                 self.lat[key] = Side(key, n_med)
-                self.create_subscription(
-                    Image, f'{ns}/{s}',
-                    lambda m, k=self.lat[key]: self._on_rgb(k, m),
-                    qos_profile_sensor_data, callback_group=self.cg_sub)
+            self._wire_sides(g)
 
         self.block_pub = self.create_publisher(String, '/deck_edge_block', 10)
         self.status_pub = self.create_publisher(String, '/deck_edge/status', 10)
@@ -224,15 +227,49 @@ class DeckEdgeNode(Node):
 
     def _wire(self, side, ns, g):
         s = str(g('rgb_sub').value)
-        self.create_subscription(Image, f'{ns}/{s}',
+        self._subs.append(self.create_subscription(Image, f'{ns}/{s}',
                                  lambda m, k=side: self._on_rgb(k, m), qos_profile_sensor_data,
-                                 callback_group=self.cg_sub)
-        self.create_subscription(Image, f'{ns}/{str(g("depth_sub").value)}',
+                                 callback_group=self.cg_sub))
+        self._subs.append(self.create_subscription(Image, f'{ns}/{str(g("depth_sub").value)}',
                                  lambda m, k=side: self._on_depth(k, m), qos_profile_sensor_data,
-                                 callback_group=self.cg_sub)
-        self.create_subscription(CameraInfo, f'{ns}/{str(g("info_sub").value)}',
+                                 callback_group=self.cg_sub))
+        self._subs.append(self.create_subscription(CameraInfo, f'{ns}/{str(g("info_sub").value)}',
                                  lambda m, k=side: self._on_info(k, m), qos_profile_sensor_data,
-                                 callback_group=self.cg_sub)
+                                 callback_group=self.cg_sub))
+
+    def _wire_sides(self, g):
+        s = str(g('side_rgb_sub').value)
+        for key, ns in (('left', str(g('left_ns').value)),
+                        ('right', str(g('right_ns').value))):
+            self._subs.append(self.create_subscription(
+                Image, f'{ns}/{s}',
+                lambda m, k=self.lat[key]: self._on_rgb(k, m),
+                qos_profile_sensor_data, callback_group=self.cg_sub))
+
+    def _set_wired(self, on):
+        """[2026-12-20] 판정을 끄면 영상 구독을 전부 내린다. 콜백만 건너뛰면 영상
+        역직렬화·변환이 그대로 돌아 꺼진 상태에서도 CPU 113% 였다 (ZED 2대 + 측면 2대 실측).
+        다시 켜면 새로 구독한다 — 첫 프레임 전까지는 영상 나이로 stale 이 된다."""
+        if on == self._wired:
+            return
+        if not on:
+            for sub in self._subs:
+                self.destroy_subscription(sub)
+            self._subs = []
+            for sd in list(self.sides.values()) + list(self.lat.values()):
+                sd.rgb = None
+                sd.depth = None
+                sd.last = {}        # 묵은 판정이 다시 켰을 때 막음으로 쓰이지 않게
+                sd.img_t = 0.0
+        else:
+            g = self._g
+            for key, ns in (('forward', str(g('front_ns').value)),
+                            ('backward', str(g('back_ns').value))):
+                self._wire(self.sides[key], ns, g)
+            if self.lat:
+                self._wire_sides(g)
+        self._wired = on
+        self.get_logger().warning(f"데크끝 판정 {'켬 — 영상 구독 재개' if on else '끔 — 영상 구독 내림'}")
 
     # ---- 입력 --------------------------------------------------------------
     def _on_rgb(self, side, msg):
@@ -258,6 +295,8 @@ class DeckEdgeNode(Node):
         #   2차년도는 측면이 GMSL(ZED X One)이라 한 번에 한 대만 열 수 있어
         #   요청/응답으로 순차 판정했는데, 지금은 USB 305 라 **둘 다 상시
         #   스트리밍**이다. 추론만 돌아가며 하면 된다 (세그 1회 ~90ms).
+        if not bool(self.get_parameter('enabled').value):
+            return          # 판정 꺼짐 — 추론하지 않는다 (발행은 계속, enabled=false 로)
         self.turn += 1
         order = ['forward', 'backward'] + (['left', 'right'] if self.lat else [])
         key = order[self.turn % len(order)]
@@ -346,6 +385,17 @@ class DeckEdgeNode(Node):
     def _publish(self):
         block, slow, reasons = [], [], []
         detail = {}
+        _en = bool(self.get_parameter('enabled').value)
+        self._set_wired(_en)
+        if not _en:
+            # 묵은 판정으로 막지 않는다. 측면은 모름(닫힘)으로 낸다.
+            self.block_pub.publish(String(data=json.dumps(
+                {'block': [], 'slow': [], 'side': {k: False for k in self.lat},
+                 'reason': '판정 꺼짐'}, ensure_ascii=False)))
+            self.status_pub.publish(String(data=json.dumps(
+                {'t': round(time.time(), 1), 'enabled': False, 'block': [], 'slow': [],
+                 'side': {k: False for k in self.lat}, 'detail': {}}, ensure_ascii=False)))
+            return
         for key, side in self.sides.items():
             b, s, why = self._decide(side)
             if b:
@@ -393,7 +443,7 @@ class DeckEdgeNode(Node):
              'reason': ' · '.join(reasons)},
             ensure_ascii=False)))
         self.status_pub.publish(String(data=json.dumps(
-            {'t': round(time.time(), 1), 'block': block, 'slow': slow,
+            {'t': round(time.time(), 1), 'enabled': True, 'block': block, 'slow': slow,
              # ⚠ `side` 는 **여기에도** 실어야 한다. 자율 고리는 status 를
              #   구독하는데 block 쪽에만 넣었더니 항상 빈 값을 받아 좌우를
              #   '모름 → 닫힘' 으로 떨어뜨렸다 (2026-11-05: 좌측이 열려

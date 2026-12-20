@@ -276,10 +276,12 @@ canvas{display:block;width:100%;border-radius:10px;background:#0C0F13;touch-acti
       <div class="small muted">켜기는 두 번 눌러야 합니다. 노드가 다시 뜨면 기본값으로 돌아가니 재시작 뒤에는 꼭 확인하세요.</div>
     </div>
     <div class="card">
-      <div class="row"><h2>데크 끝 판정 · 주행 카메라</h2><span id="deckState" class="small"></span></div>
+      <div class="row"><h2>데크 끝 판정</h2><span id="deckState" class="small"></span><span id="deckNode" class="small muted"></span></div>
       <div class="row"><button id="bDeckOn" class="pri">켜기 (현장)</button><button id="bDeckOff">끄기 (시연)</button><span class="small muted mono" id="zedLoad"></span></div>
-      <div class="small">주행 카메라(ZED 전·후방): <span id="zedState"></span></div>
-      <div class="small muted">끄면 데크 끝에서 주행을 막지 않고, 판정에 쓰는 주행 카메라(ZED)도 같이 꺼져 CPU 가 크게 줄어듭니다 (판정이 7코어를 씀). 테스트베드 시연에서만 끄세요. 켜면 카메라가 뜨는 30초~1분 동안 '입력 두절' 로 주행이 멈춰 있다가 풀립니다. 끄기는 두 번 눌러야 하고, 미션 중에는 끌 수 없습니다. 설정은 재시작해도 유지됩니다.</div>
+      <div class="small muted">끄면 데크 끝에서 주행을 막지 않고 판정 노드가 추론을 쉽니다 (CPU 절약). <b>주행 카메라는 그대로</b> 둡니다. 켤 때 주행 카메라가 꺼져 있으면 같이 켜지고, 뜨는 30초~1분 동안 '입력 두절' 로 주행이 멈춰 있다가 풀립니다. 끄기는 두 번 눌러야 하고, 미션 중에는 끌 수 없습니다. 설정은 재시작해도 유지됩니다.</div>
+      <div class="row" style="margin-top:10px"><h2>주행 카메라 (ZED 전·후방)</h2><span id="zedState" class="small"></span></div>
+      <div class="row"><button id="bZedOn">카메라 켜기</button><button id="bZedOff">카메라 끄기</button></div>
+      <div class="small muted">rosbag '전체' 에 전·후방 영상을 남기려면 켜 두세요. 두 대가 GPU 를 씁니다. 판정이 켜져 있으면 끌 수 없고, 미션 중에도 끌 수 없습니다. 켜는 데 30초~1분 걸립니다.</div>
     </div>
   </div>
 </section>
@@ -371,7 +373,7 @@ function render(){
     if(S.deck_edge_enabled===false)msgs.push('⚠ 데크 끝 차단 꺼짐 (시연 모드) — 데크 끝에서 멈추지 않습니다. 현장에서는 켜세요.');
     if(a.lock&&!a.lock.mine)msgs.push(`다른 화면(${a.lock.client})이 조작 중입니다.`);
     $('banner').hidden=!msgs.length;$('banner').className='act warn';$('banner').textContent=msgs.join(' ');
-    if(S.deck_edge_enabled===false){const b=document.createElement('button');b.textContent='데크 끝 차단 켜기';b.className='pri';b.style.cssText='margin-left:10px;min-height:36px';b.onclick=()=>cmd('deck_edge',{on:true},'데크 끝 판정을 켰습니다 — 주행 카메라가 뜨는 동안 잠시 멈춰 있습니다');$('banner').appendChild(b);}
+    if(S.deck_edge_enabled===false){const b=document.createElement('button');b.textContent='데크 끝 차단 켜기';b.className='pri';b.style.cssText='margin-left:10px;min-height:36px';b.onclick=()=>cmd('deck_edge',{on:true},'데크 끝 판정을 켰습니다 — 주행 카메라가 꺼져 있었다면 뜨는 동안 잠시 멈춰 있습니다');$('banner').appendChild(b);}
   }
   const sf=S.safety||{};const es=S.estop||sf.stop_switch||sf.inputs_stale;
   chip($('cSafe'),S.estop?'비상정지':sf.stop_switch?'STOP 스위치':sf.inputs_stale?'안전 입력 두절':S.estop===null?'안전 모름':'안전 정상',es?'bad':S.estop===null?'warn':'');
@@ -382,8 +384,10 @@ function render(){
   const b=S.rosbag||{};$('cBag').hidden=!b.on;if(b.on)$('cBag').textContent=`● 기록 ${Math.floor(b.sec/60)}:${String(b.sec%60).padStart(2,'0')} · ${b.mb}MB`;
 {
   const de=S.deck_edge_enabled;$('deckState').innerHTML=de===true?'<span class="st-ok">켜짐 (현장)</span>':de===false?'<span class="st-warn">꺼짐 (시연)</span>':'<span class="muted">모름</span>';
-  $('bDeckOn').disabled=de===true&&S.zed_running!==false;$('bDeckOff').disabled=de===false&&S.zed_running!==true;   // 판정과 카메라가 어긋나 있으면 맞출 수 있게
+  const dn=S.deck_node_enabled;$('deckNode').textContent=dn==null?'':(de!=null&&dn!==de)?' · 판정 노드 맞추는 중':dn?' · 판정 노드 동작 중':' · 판정 노드 쉬는 중';
+  $('bDeckOn').disabled=de===true&&S.zed_running!==false;$('bDeckOff').disabled=de===false;   // 켜짐인데 카메라가 꺼져 있으면 켜기로 맞출 수 있게
   const zr=S.zed_running;$('zedState').innerHTML=zr===true?'<span class="st-ok">켜짐</span>':zr===false?'<span class="muted">꺼짐</span>':'<span class="muted">모름</span>';
+  $('bZedOn').disabled=zr===true;$('bZedOff').disabled=zr===false||de===true;
 $('zedLoad').textContent=S.system&&S.system.cpu!=null?`CPU ${S.system.cpu}% · GPU ${S.system.gpu??'–'}% · ${S.system.temp_c??'–'}°C`:'';
   if(!deckArm){$('bDeckOff').textContent='끄기 (시연)';$('bDeckOff').className='';}
 }
@@ -593,7 +597,9 @@ function rArea(){if(!S)return;bcSegSync();drawBeacons();$('waJson').textContent=
 let deckArm=0;
 $('bDeckOn').onclick=()=>cmd('deck_edge',{on:true},'데크 끝 판정을 켰습니다 — 주행 카메라가 뜨는 30초~1분 동안 주행이 멈춰 있습니다');
 $('bDeckOff').onclick=()=>{if(!deckArm){deckArm=setTimeout(()=>{deckArm=0;},4000);$('bDeckOff').textContent='한 번 더 누르면 끕니다';$('bDeckOff').className='arm';return;}
-  clearTimeout(deckArm);deckArm=0;cmd('deck_edge',{on:false},'데크 끝 판정과 주행 카메라를 껐습니다 (시연 모드)');};
+  clearTimeout(deckArm);deckArm=0;cmd('deck_edge',{on:false},'데크 끝 판정을 껐습니다 (시연 모드) — 주행 카메라는 그대로입니다');};
+$('bZedOn').onclick=()=>cmd('zed',{on:true},'주행 카메라를 켭니다 — 30초~1분 걸립니다');
+$('bZedOff').onclick=()=>cmd('zed',{on:false},'주행 카메라를 껐습니다');
 let preset='state',camT=0,bigCam=null,bigBusy=false;
 const CAMN={work:'작업 카메라',detection:'검출 결과',front:'전방 ZED',rear:'후방 ZED',left:'좌측',right:'우측'};
 const PNOTE={state:'상태 토픽만. 분당 약 2 MB.',work:'+ 작업 카메라 JPEG · 깊이 무손실. 분당 약 0.3 GB.',all:'+ 좌·우 · ZED 전·후방 (압축) · 깊이 무손실. 분당 약 1 GB. 현장 상시 기록용.',raw:'작업·좌·우 카메라 원본 + ZED 압축. 분당 약 4 GB — 5분 뒤 자동 정지. 장면 수집용.'};
