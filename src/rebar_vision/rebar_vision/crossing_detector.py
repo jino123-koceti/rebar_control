@@ -183,6 +183,8 @@ class CrossingDetector(Node):
         self.model = None
         self.color = None
         self.depth = None
+        self.t_color = 0.0        # 마지막 컬러 **수신** 시각 (헤더 스탬프 아님)
+        self.t_depth = 0.0
         self.K = None                                  # fx, fy, cx, cy
 
         self.create_subscription(Image, '/camera/color/image_raw',
@@ -201,6 +203,8 @@ class CrossingDetector(Node):
         #   ⚠ 둘 다 기본 꺼짐 — 끄면 이 기능이 없던 때와 똑같다. 정답 대비 정확도는 아직 미검증.
         #   배근 방향(`dir1_cam`)은 `tying_planner` 의 `diag_mode` 가 집게를 배근 대각에 맞추는 데 쓴다.
         self.declare_parameter('local_refine', True)  # [2026-11-18 RB441T 기본값] 기록만 (apply 는 꺼짐) — drop_lower_layer·대각이 쓴다
+        # 영상이 이보다 오래되면 검출하지 않는다 (0 = 끔). `_not_ready` 주석 참고
+        self.declare_parameter('image_max_age_sec', 3.0)
         self.declare_parameter('local_refine_apply', False)
         # [2026-12-02] 후보정 v2. docs/design/REFINE_v2_20261202.md
         # ⚠⚠ **v2 는 캘리 모델의 입력 좌표를 바꾼다.** 화소 깊이로 맞춘 기존
@@ -370,10 +374,12 @@ class CrossingDetector(Node):
     # ---- 입력 --------------------------------------------------------------
     def _on_color(self, msg):
         self.color = msg
+        self.t_color = time.time()
         self.color_buf.append(msg)      # 변환은 하지 않는다 — 검출 때 쓸 것만 바꾼다
 
     def _on_depth(self, msg):
         self.depth = msg
+        self.t_depth = time.time()
         # ⚠ 원본 메시지가 아니라 **배열로** 쌓는다 — 뒤에서 한 번에 쌓으려면
         #   변환을 N 번 해야 하고, 해상도가 섞이면 stack 이 터진다.
         try:
@@ -963,6 +969,25 @@ class CrossingDetector(Node):
             return 'depth 영상 없음 (depth_registration 확인)'
         if self.K is None:
             return 'camera_info 없음'
+        # ⚠⚠ [2026-12-18] **묵은 영상으로 추론하면 안 된다.**
+        #   예전에는 `is None` 만 봤다. 한 번이라도 프레임이 오면 마지막 장이
+        #   영원히 남으므로, 카메라가 죽어도 그 사진으로 계속 검출했다.
+        #   실제 사고: 13:37 에 USB 허브를 건드려 작업 카메라가 끊겼는데
+        #   13:41·13:42 미션이 **검출 11개로 두 번 똑같이** 나왔다 — 200mm
+        #   전진한 뒤인데 같은 사진이었다. 결속이 전진 전 좌표로 들어갔다.
+        #   **카메라가 빠지면 멈춰야 한다. 틀린 자리에 결속하는 것보다 낫다.**
+        #   0 = 검사 끔(예전 동작). 기본 3초 — 10fps 발행이라 넉넉하다.
+        try:
+            lim = float(self.get_parameter('image_max_age_sec').value)
+        except Exception:
+            lim = 0.0
+        if lim > 0:
+            now = time.time()
+            for nm, t in (('컬러', self.t_color), ('depth', self.t_depth)):
+                age = now - t
+                if t <= 0 or age > lim:
+                    return (f'{nm} 영상이 묵었다 ({age:.1f}초 > {lim:.0f}초) — '
+                            f'카메라가 끊겼다. 묵은 사진으로 검출하지 않는다')
         return None
 
     def _merge(self, raw):
