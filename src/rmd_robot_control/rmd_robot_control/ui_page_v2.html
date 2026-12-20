@@ -297,7 +297,7 @@ canvas{display:block;width:100%;border-radius:10px;background:#0C0F13;touch-acti
   </div>
   <div class="stack">
     <div class="card" id="repSumCard"><h2>작업 요약</h2><div id="repSum" class="small">–</div></div>
-    <div class="card"><div class="row"><h2>작업 위치 (비컨)</h2><span class="muted small" id="repTrkSub"></span></div><canvas id="repTrk" aria-label="미션 중 비컨 궤적"></canvas></div>
+    <div class="card"><div class="row"><h2>작업 위치 (비컨)</h2><span class="muted small" id="repTrkSub"></span><button id="bTrkZoom" class="small" style="margin-left:auto">작업영역 전체</button></div><canvas id="repTrk" aria-label="미션 중 비컨 궤적"></canvas><div class="small muted" id="repTrkLeg"></div></div>
     <div class="card"><h2>배근 요약</h2>
       <div class="row small" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
         <label>설계 가로근 간격 (mm)<input type="number" id="nomX" placeholder="예 200" step="10"></label>
@@ -699,16 +699,23 @@ function renderRep(id,d){repD={id,d};const R=d.report||{},T=R.tot||{},sp=R.spots
     `<td>${p==null?'<span class="muted">결속 후 기록 없음</span>':p.length?p.map(q=>`<span class="${q.ok?'st-ok':'st-bad'}" title="${esc(q.state)}">${q.idx}·${q.pose}${q.ok?'':' ✗'}</span>`).join('  ')+` <span class="muted">(${p.filter(q=>q.ok).length}/${p.length})</span>`:'<span class="muted">없음</span>'}</td>`+
     `<td class="small">${RJ.filter(([k])=>z.rej[k]).map(([k,t])=>`${t} ${z.rej[k]}`).join(' · ')||'–'}</td></tr>`;}).join('')||'<tr><td colspan="4" class="muted">자리 기록 없음</td></tr>';
   drawRepTrk(R.track);}
-function drawRepTrk(K){const cv=$('repTrk');if(!cv.clientWidth)return;
+let trkZoom=true,trkLast=null;
+$('bTrkZoom').onclick=()=>{trkZoom=!trkZoom;$('bTrkZoom').textContent=trkZoom?'작업영역 전체':'경로 확대';drawRepTrk(trkLast);};
+function drawRepTrk(K){trkLast=K;const cv=$('repTrk');if(!cv.clientWidth)return;$('repTrkLeg').textContent='';
   if(!K||!K.pts||!K.pts.length){const f=fitXf(cv,[[0,0],[2,1]],true,0.3),c=prepCv(cv,f);c.fillStyle='#7D8995';c.font='13px sans-serif';c.fillText('이 미션에는 비컨 위치 기록이 없습니다 (2026-12-18 15:30 이후 미션부터 남습니다)',12,28);$('repTrkSub').textContent='';return;}
-  const q=K.area||[],all=K.pts.map(p=>[p[0],p[1]]).concat(q),f=fitXf(cv,all,true,0.4),c=prepCv(cv,f);gridLines(c,f,0.5,'#1C2229');
+  const FU=K.fused&&K.fused.pts&&K.fused.pts.length?K.fused:null;
+  // 확대: 경로(융합이 있으면 융합 + 정지점) 기준. 전체: 작업영역까지
+  const q=K.area||[],core=FU?FU.pts.map(p=>[p[0],p[1]]).concat((FU.stops||[]).map(s=>[s.x,s.y])):K.pts.map(p=>[p[0],p[1]]);
+  const all=trkZoom?core:K.pts.map(p=>[p[0],p[1]]).concat(q),f=fitXf(cv,all,true,trkZoom?0.15:0.4),c=prepCv(cv,f);gridLines(c,f,trkZoom?0.1:0.5,'#1C2229');
   if(q.length===4){c.fillStyle='rgba(60,203,127,.08)';c.strokeStyle='rgba(60,203,127,.9)';c.lineWidth=2;c.beginPath();q.forEach((p,i)=>i?c.lineTo(f.X(p[0]),f.Y(p[1])):c.moveTo(f.X(p[0]),f.Y(p[1])));c.closePath();c.fill();c.stroke();}
-  c.strokeStyle='rgba(77,163,255,.8)';c.lineWidth=2;c.beginPath();K.pts.forEach((p,i)=>i?c.lineTo(f.X(p[0]),f.Y(p[1])):c.moveTo(f.X(p[0]),f.Y(p[1])));c.stroke();
-  K.pts.filter(p=>p[2]===false).forEach(p=>{c.fillStyle='#FF6B63';c.beginPath();c.arc(f.X(p[0]),f.Y(p[1]),3,0,7);c.fill();});
-  const a=K.pts[0],b=K.pts[K.pts.length-1];c.fillStyle='#3CCB7F';c.beginPath();c.arc(f.X(a[0]),f.Y(a[1]),6,0,7);c.fill();c.fillStyle='#FFC66B';c.beginPath();c.arc(f.X(b[0]),f.Y(b[1]),6,0,7);c.fill();
+  c.strokeStyle=FU?'rgba(255,198,107,.35)':'rgba(77,163,255,.8)';c.lineWidth=FU?1:2;c.beginPath();K.pts.forEach((p,i)=>i?c.lineTo(f.X(p[0]),f.Y(p[1])):c.moveTo(f.X(p[0]),f.Y(p[1])));c.stroke();
+  if(FU){c.strokeStyle='rgba(60,203,127,.95)';c.lineWidth=3;c.beginPath();FU.pts.forEach((p,i)=>i?c.lineTo(f.X(p[0]),f.Y(p[1])):c.moveTo(f.X(p[0]),f.Y(p[1])));c.stroke();
+    (FU.stops||[]).forEach((s,i)=>{c.strokeStyle=s.used===false?'#FF6B63':'#9AA7B4';c.lineWidth=1.5;const X=f.X(s.x),Y=f.Y(s.y);c.beginPath();c.moveTo(X-4,Y-4);c.lineTo(X+4,Y+4);c.moveTo(X+4,Y-4);c.lineTo(X-4,Y+4);c.stroke();});}
+  else K.pts.filter(p=>p[2]===false).forEach(p=>{c.fillStyle='#FF6B63';c.beginPath();c.arc(f.X(p[0]),f.Y(p[1]),3,0,7);c.fill();});
+  const P=FU?FU.pts:K.pts,a=P[0],b=P[P.length-1];c.fillStyle='#3CCB7F';c.beginPath();c.arc(f.X(a[0]),f.Y(a[1]),6,0,7);c.fill();c.fillStyle='#FFC66B';c.beginPath();c.arc(f.X(b[0]),f.Y(b[1]),6,0,7);c.fill();
   c.fillStyle='#E8EDF2';c.font='11px sans-serif';c.fillText('시작',f.X(a[0])+9,f.Y(a[1])-6);c.fillText('끝',f.X(b[0])+9,f.Y(b[1])+14);
-  c.fillStyle='#7D8995';c.fillText('격자 0.5 m · 사각 = 작업영역 · 빨간 점 = 영역 밖',8,f.h-8);
-  $('repTrkSub').textContent=`${K.src==='uwb'?'UWB':'Marvelmind'} · ${K.n}초 기록${K.n_out?` · 영역 밖 ${K.n_out}초`:' · 전 구간 영역 안'}`;}
+  $('repTrkLeg').textContent=`격자 ${trkZoom?'0.1':'0.5'} m · 초록 사각 = 작업영역`+(FU?' · 굵은 초록 = 엔코더+비컨 융합 · 옅은 주황 = 비컨 원값 · × = 정지 중 비컨 중앙값 (빨강 = 버림)':' · 빨간 점 = 영역 밖');
+  $('repTrkSub').textContent=`${K.src==='uwb'?'UWB':'Marvelmind'} · ${K.n}초 기록${K.n_out?` · 비컨 원값 영역 밖 ${K.n_out}초`:' · 전 구간 영역 안'}${FU?` · 엔코더 융합 (정지점 ${FU.n_used}개 반영${FU.n_drop?` · ${FU.n_drop}개 버림`:''})`:K.fused_err?' · 융합 실패':''}`;}
 $('bRepPrint').onclick=async()=>{const im=[...document.querySelectorAll('#corners img')];im.forEach(i=>i.loading='eager');
   await Promise.race([Promise.all(im.map(i=>i.complete?0:new Promise(r=>{i.onload=i.onerror=r;}))),new Promise(r=>setTimeout(r,8000))]);print();};
 async function loadMission(id){loadRepMap(id);try{const d=await getJ('/missions/'+encodeURIComponent(id));

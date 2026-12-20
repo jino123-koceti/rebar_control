@@ -98,6 +98,11 @@ from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import Point
 from std_msgs.msg import Bool, Empty, Float32, Int32, String
 
+try:
+    from rmd_robot_control.track_fusion import fuse_track
+except ImportError:          # 모듈이 없으면 융합만 빠진다
+    fuse_track = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_FILE = os.path.join(HERE, 'ui_page.html')
 PAGE_V2 = os.path.join(HERE, 'ui_page_v2.html')     # 태블릿 UI (GET /v2)
@@ -177,6 +182,8 @@ class Bridge(Node):
         dp('mm_area_beacons', [52, 9, 25])
         dp('uwb_area_anchors', ['3202', '27CC', '1057'])
         dp('beacon_source', 'auto')         # 화면 기본 선택: auto|marvelmind|uwb
+        # [2026-12-20] 리포트 '작업 위치' 를 엔코더(미션 단계)+정지 중 비컨 중앙값으로 융합. track_fusion.py
+        dp('track_fusion', False)
         dp('missions_root', '')              # '' = ~/ros2_ws/src/rebar_control/data/missions
         dp('bags_root', '')                  # '' = ~/ros2_ws/bags
         dp('bag_min_free_gb', 20.0)
@@ -353,6 +360,7 @@ class Bridge(Node):
         self._mm_area = [int(v) for v in g('mm_area_beacons')]
         self._uwb_area = [str(v).upper() for v in g('uwb_area_anchors')]
         self._bsrc = str(g('beacon_source') or 'auto')
+        self._fuse_on = bool(g('track_fusion'))
         self.create_subscription(String, '/uwb/state', self._on_uwb, 10)
         # 비컨 궤적을 1초마다 파일에 남긴다 — 리포트가 미션 구간만 잘라 그린다.
         #   화면 궤적은 2분치뿐이고 rosbag 은 늘 켜져 있지 않아서 따로 둔다. 하루 한 파일.
@@ -677,7 +685,7 @@ class Bridge(Node):
         """[t0, t1] 구간의 비컨 궤적. {src, pts:[[x,y,in]], area, n} 또는 None."""
         if not (t0 and t1) or not os.path.isdir(self._trk_dir):
             return None
-        pts, area, src = [], None, None
+        pts, ts, area, src = [], [], None, None
         days = sorted({time.strftime('%Y%m%d', time.localtime(t)) for t in (t0, t1)})
         for day in days:
             p = os.path.join(self._trk_dir, day + '.jsonl')
@@ -695,13 +703,15 @@ class Bridge(Node):
                         area = d['area']
                     elif d['t'] >= t0 - 5:
                         pts.append([d['x'], d['y'], d.get('in')])
+                        ts.append(d['t'])
                         src = d.get('src')
         if not pts:
             return None
         n = len(pts)
         n_out = sum(1 for q in pts if q[2] is False)
         step = max(1, n // cap)
-        return {'src': src, 'area': area, 'n': n, 'n_out': n_out, 'pts': pts[::step] + [pts[-1]]}
+        return {'src': src, 'area': area, 'n': n, 'n_out': n_out, 'pts': pts[::step] + [pts[-1]],
+                '_smp': [(t, q[0], q[1]) for t, q in zip(ts, pts)], '_step': step}
 
     def _mission_report(self, d, mid, mission, t0, t1):
         """리포트 머리말·자리별 표에 쓸 값. 파일에 있는 것만 센다 — 추정하지 않는다."""
@@ -749,7 +759,25 @@ class Bridge(Node):
         rep['steps_done'] = sum(1 for s in st if s.get('state') == '완료') if st else None
         rep['detail'] = ms.get('detail')
         # 서로 다른 교차점 수는 화면이 /missions/<id>/map 의 stats 에서 가져온다 (같은 계산을 두 번 안 한다)
-        rep['track'] = self._track_between(t0, t1)
+        rep['track'] = trk = self._track_between(t0, t1)
+        if trk:
+            smp, step = trk.pop('_smp'), trk.pop('_step')
+            if self._fuse_on and fuse_track is not None:
+                try:
+                    evs = []
+                    with open(os.path.join(d, 'events.jsonl'), encoding='utf-8') as f:
+                        for ln in f:
+                            if '"mission"' in ln[:80] or '"drive"' in ln[:80]:
+                                try:
+                                    evs.append(json.loads(ln))
+                                except ValueError:
+                                    pass
+                    fu = fuse_track(smp, evs, MM_PER_TURN)
+                    if fu:
+                        fu['pts'] = fu['pts'][::step] + [fu['pts'][-1]]
+                        trk['fused'] = fu
+                except Exception as e:
+                    trk['fused_err'] = f'{type(e).__name__}: {e}'
         return rep
 
     def _on_uwb(self, m):
