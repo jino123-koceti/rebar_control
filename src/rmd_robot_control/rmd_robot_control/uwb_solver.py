@@ -127,6 +127,8 @@ class Solver:
         if cfg is not None:
             self.cfg = dict(cfg)
             self.last = None
+            # 높이차 자동 추정을 새로 시작 — 예전 배치에서 모은 |z| 가 섞이면 안 된다 (2026-12-20)
+            self.zs = []
         if dz is not None:
             self.dz_fixed = float(dz)
 

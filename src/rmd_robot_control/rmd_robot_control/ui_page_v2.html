@@ -609,7 +609,8 @@ function uwbMark(){uwbEdit=true;}
 function rUwbCfg(){const U=S.uwb,PB=pickB();$('uwbCfg').hidden=!(U&&PB.name==='uwb');if($('uwbCfg').hidden)return;
   const mode=uwbMode||U.mode||'tag';document.querySelectorAll('[data-um]').forEach(b=>b.classList.toggle('on',b.dataset.um===mode));
   const so=U.solve||{};
-  $('uwbInfo').innerHTML=(U.mode==='self'?`지금: <b>장비가 계산</b> · 잔차 ${so.res_m??'–'} m · 높이차 ${so.dz??'–'} m (${so.dz_auto?'자동':'지정'}) · 쓴 비컨 ${(so.used||[]).join(', ')||'–'}${so.dropped?` · 뺀 비컨 ${so.dropped}`:''} · 튄 거리 버림 ${so.n_range_rej??0}${so.fw_pos?` · 비컨 계산값 (${(+so.fw_pos.x).toFixed(2)}, ${(+so.fw_pos.y).toFixed(2)})`:''}`:'지금: <b>비컨이 계산</b> (비컨에 저장된 좌표 사용)')+(uwbEdit?' · <span class="st-warn">편집 중 — 저장해야 적용</span>':'');
+  $('uwbInfo').innerHTML=(U.mode==='self'?`지금: <b>장비가 계산</b> · 잔차 ${so.res_m??'–'} m · 높이차 ${so.dz??'–'} m (${so.dz_auto?'자동':'지정'}) · 쓴 비컨 ${(so.used||[]).join(', ')||'–'}${so.dropped?` · 뺀 비컨 ${so.dropped}`:''} · 튄 거리 버림 ${so.n_range_rej??0}${so.fw_pos?` · 비컨 계산값 (${(+so.fw_pos.x).toFixed(2)}, ${(+so.fw_pos.y).toFixed(2)})`:''}`:'지금: <b>비컨이 계산</b> (비컨에 저장된 좌표 사용)')+(uwbEdit?' · <span class="st-warn">편집 중 — 저장해야 적용</span>':'')
+    +(U.mode==='self'&&so.dz_auto&&(so.used||[]).length<4?'<br><span class="st-warn">⚠ 비컨 3개 + 높이차 자동이면 좌표가 틀려도 높이차가 맞춰 버려 잔차가 작게 나옵니다 — 높이차를 재서 넣어야 잔차로 좌표를 검증할 수 있습니다.</span>':'');
   if(uwbEdit)return;
   const roles=U.roles||[];const R=a=>roles[0]===a?'o':roles[1]===a?'x':roles[2]===a?'y':'';
   const f=v=>v==null?'':(+v).toFixed(3);
