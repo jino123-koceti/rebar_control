@@ -644,7 +644,7 @@ class Bridge(Node):
         now = time.time()
         u = self._uwb
         if u and u.get('ok') and u.get('tag') and now - u['t'] < 2:
-            an = {str(a['addr']).upper(): a for a in (u.get('anchors') or [])}
+            an = {str(a['addr']).upper(): a for a in (u.get('anchors') or []) if a.get('x') is not None}
             ar = _rect_area(*[(k, (an[k]['x'], an[k]['y'])) if k in an else None
                               for k in self._uwb_area[:3]], (u['tag']['x'], u['tag']['y']))
             return 'uwb', u['tag']['x'], u['tag']['y'], ar
@@ -1004,7 +1004,7 @@ class Bridge(Node):
             age = round(now - u['t'] + (u.get('age_s') or 0.0), 2) if u.get('age_s') is not None else None
             live = bool(u.get('ok')) and now - u['t'] < 2
             tg = u.get('tag')
-            an = {str(a['addr']).upper(): a for a in (u.get('anchors') or [])}
+            an = {str(a['addr']).upper(): a for a in (u.get('anchors') or []) if a.get('x') is not None}
             nn = (u.get('n_ok') or 0) + (u.get('n_dropped') or 0)
             out['uwb'] = {
                 'stationary': [{'addr': k, 'x': a['x'], 'y': a['y'], 'z': a['z'],
@@ -1017,6 +1017,12 @@ class Bridge(Node):
                     'bad_frac': round((u.get('n_dropped') or 0) / max(1, nn), 3)},
                 'trail': [[p[0], p[1]] for p in self._uwb_trail[-120:]],
                 'status': {k: u.get(k) for k in ('ok', 'rate_hz', 'n_dropped', 'port_ok', 'err', 'qf')},
+                # [2026-12-20] 장비에서 풀기 (uwb_bridge solve_mode) — 화면의 좌표 편집용
+                'mode': u.get('mode') or 'tag',
+                'solve': {k: u.get(k) for k in ('res_m', 'dz', 'dz_auto', 'used', 'dropped',
+                                                 'ranges', 'fw_pos', 'n_range_rej')},
+                'anchors_all': u.get('anchors') or [],
+                'roles': list(self._uwb_area[:3]),
                 'area': _rect_area(
                     *[(k, (an[k]['x'], an[k]['y'])) if k in an else None for k in self._uwb_area[:3]],
                     (tg['x'], tg['y']) if tg and live else None),
@@ -1164,6 +1170,52 @@ class Bridge(Node):
                 note += self._persist_yaml('launch', 'use_zed', True)
                 note += ' · 주행 카메라도 켬'
             self.get_logger().warning(f"데크끝 차단 {'켬' if on else '끔 (시연 모드)'} — UI 에서{note}")
+        elif what == 'uwb/config':
+            # [2026-12-20] UWB 앵커 좌표·역할·풀이 모드를 화면에서 (B안 — 앵커를 USB 로 안 꽂는다).
+            #   body: {mode?: 'tag'|'self', anchors?: {주소: [x, y, z]}, dz?: 숫자|null(자동),
+            #          roles?: [원점, X, Y]}
+            self._need_v2()
+            if (self._raw.get('mission') or {}).get('phase') == 'run':
+                raise Reject('미션 중에는 UWB 설정을 바꾸지 않는다 — 끝난 뒤에')
+            from rcl_interfaces.msg import ParameterType as PT
+            ps, notes = [], []
+            if 'anchors' in body:
+                an = body.get('anchors') or {}
+                items = []
+                for a, v in an.items():
+                    a = str(a).strip().upper()[-4:]
+                    if not re.fullmatch(r'[0-9A-F]{4}', a):
+                        raise Reject(f'앵커 주소가 이상하다: {a!r}', 400)
+                    try:
+                        x, y, z = (float(t) for t in (list(v) + [0.0])[:3])
+                    except (TypeError, ValueError):
+                        raise Reject(f'{a} 좌표가 숫자가 아니다', 400)
+                    if not all(math.isfinite(t) and abs(t) < 500 for t in (x, y, z)):
+                        raise Reject(f'{a} 좌표 범위가 이상하다', 400)
+                    items.append(f'{a}:{x:.3f},{y:.3f},{z:.3f}')
+                ps.append(('anchor_xyz', PT.PARAMETER_STRING_ARRAY, items or ['']))
+            if 'dz' in body:
+                dz = body.get('dz')
+                dz = -1.0 if dz is None or dz == '' else float(dz)
+                if not math.isfinite(dz) or dz > 5:
+                    raise Reject('높이차가 이상하다', 400)
+                ps.append(('tag_dz_m', PT.PARAMETER_DOUBLE, dz))
+            if 'mode' in body:
+                m = str(body.get('mode'))
+                if m not in ('tag', 'self'):
+                    raise Reject('mode 는 tag|self', 400)
+                ps.append(('solve_mode', PT.PARAMETER_STRING, m))
+            if ps:
+                self._set_params('uwb_bridge', ps)
+                for name, _, v in ps:
+                    notes.append(self._persist_yaml_value('uwb_bridge', name, v))
+            if 'roles' in body:
+                r = [str(a).strip().upper()[-4:] for a in (body.get('roles') or [])]
+                if len(r) != 3 or len(set(r)) != 3:
+                    raise Reject('역할은 원점·X·Y 서로 다른 앵커 셋', 400)
+                self._uwb_area = r
+                notes.append(self._persist_yaml_value('ui_bridge', 'uwb_area_anchors', r))
+            self.get_logger().warning(f'UWB 설정 변경 — {body}{"".join(notes)}')
         elif what == 'zed':
             self._need_v2()
             on = body.get('on')
@@ -1403,6 +1455,72 @@ class Bridge(Node):
                 f.write('\n'.join(lines))
             os.replace(tmp, path)
             return ' · ui_v2.yaml 에도 저장'
+        except Exception as e:
+            return f' (ui_v2.yaml 저장 실패: {e})'
+
+    def _set_params(self, node_name, items):
+        """items: [(이름, ParameterType, 값)] — 한 번에 보낸다. 실패하면 Reject."""
+        from rcl_interfaces.srv import SetParameters
+        from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType as PT
+        cli = self._param_cli.get(node_name)
+        if cli is None:
+            cli = self._param_cli[node_name] = self.create_client(
+                SetParameters, f'/{node_name}/set_parameters')
+        if not cli.wait_for_service(timeout_sec=1.0):
+            raise Reject(f'{node_name} 가 안 떠 있다')
+        pl = []
+        for name, t, v in items:
+            pv = ParameterValue(type=t)
+            if t == PT.PARAMETER_STRING_ARRAY:
+                pv.string_array_value = list(v)
+            elif t == PT.PARAMETER_DOUBLE:
+                pv.double_value = float(v)
+            elif t == PT.PARAMETER_STRING:
+                pv.string_value = str(v)
+            elif t == PT.PARAMETER_BOOL:
+                pv.bool_value = bool(v)
+            pl.append(Parameter(name=name, value=pv))
+        fut = cli.call_async(SetParameters.Request(parameters=pl))
+        t0 = time.time()
+        while not fut.done() and time.time() - t0 < 2.0:
+            time.sleep(0.02)
+        if not fut.done():
+            raise Reject(f'{node_name} 응답 없음 (2초)')
+        for (name, _, _), res in zip(items, fut.result().results):
+            if not res.successful:
+                raise Reject(f'{name} 거절됨: {res.reason}')
+
+    def _persist_yaml_value(self, node, key, value):
+        """ui_v2.yaml 의 `node:` 절 안 `key:` 를 값으로 바꾸거나(주석 유지) 없으면 넣는다.
+        절이 없으면 파일 끝에 만든다. 값은 JSON 표기(문자열·숫자·리스트) — YAML 로도 맞다."""
+        try:
+            from ament_index_python.packages import get_package_share_directory
+            share = get_package_share_directory('rmd_robot_control')
+            path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.dirname(share)))), 'src', 'rebar_control', 'src', 'rmd_robot_control',
+                'config', 'ui_v2.yaml')
+            txt = json.dumps(value, ensure_ascii=False)
+            lines = open(path, encoding='utf-8').read().split('\n')
+            si = next((i for i, ln in enumerate(lines) if re.match(rf'^{node}:\s*(#.*)?$', ln)), None)
+            if si is None:
+                lines += [f'{node}:', '  ros__parameters:', f'    {key}: {txt}']
+            else:
+                end = next((j for j in range(si + 1, len(lines)) if re.match(r'^\S', lines[j])), len(lines))
+                hit = False
+                for j in range(si + 1, end):
+                    m = re.match(rf'^(\s+{key}:\s*)(\[[^\]]*\]|"[^"]*"|\'[^\']*\'|[^#\s]+)(.*)$', lines[j])
+                    if m:
+                        lines[j] = m.group(1) + txt + m.group(3)
+                        hit = True
+                        break
+                if not hit:
+                    rp = next((j for j in range(si + 1, end) if 'ros__parameters' in lines[j]), si)
+                    lines.insert(rp + 1, f'    {key}: {txt}')
+            tmp = path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines))
+            os.replace(tmp, path)
+            return f' · ui_v2.yaml {node}.{key} 저장'
         except Exception as e:
             return f' (ui_v2.yaml 저장 실패: {e})'
 

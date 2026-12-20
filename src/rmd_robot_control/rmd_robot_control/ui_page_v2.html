@@ -212,6 +212,18 @@ canvas{display:block;width:100%;border-radius:10px;background:#0C0F13;touch-acti
       <div class="row"><h2>비컨으로 자동 인식</h2><div class="grow"></div><div class="seg" id="bcSrcSeg"><button data-bsrc="auto" class="on">자동</button><button data-bsrc="marvelmind">Marvelmind</button><button data-bsrc="uwb">UWB</button></div></div>
       <canvas id="bcCv" aria-label="고정 비컨과 장비 위치 (비컨 맵 좌표)"></canvas>
       <div class="tbl" style="max-height:none"><table><thead><tr><th>비컨</th><th>x, y, z (m)</th><th>수신</th></tr></thead><tbody id="bcRows"></tbody></table></div>
+      <div id="uwbCfg" hidden style="margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:8px">
+        <div class="row"><h2 style="margin:0">UWB 비컨 좌표 · 위치 계산</h2><div class="grow"></div><div class="seg" id="uwbModeSeg"><button data-um="tag">비컨이 계산 (기존)</button><button data-um="self">장비가 계산 (아래 좌표)</button></div></div>
+        <div class="tbl" style="max-height:none"><table><thead><tr><th>비컨</th><th>x (m)</th><th>y (m)</th><th>z (m)</th><th>역할</th><th>거리</th></tr></thead><tbody id="uwbRows"></tbody></table></div>
+        <div class="row small" style="gap:6px;flex-wrap:wrap;margin-top:6px"><span>줄자로 채우기 (m):</span>
+          <span>원점→X</span><input type="number" id="dOX" step="0.01" style="width:90px">
+          <span>원점→Y</span><input type="number" id="dOY" step="0.01" style="width:90px">
+          <span>X→Y</span><input type="number" id="dXY" step="0.01" style="width:90px"><button id="bUwb3">좌표 계산</button></div>
+        <div class="row small" style="gap:6px;margin-top:6px"><span>높이차 (장비 비컨 − 고정 비컨, m)</span><input type="number" id="uwbDz" step="0.01" placeholder="비우면 자동" style="width:120px">
+          <div class="grow"></div><button id="bUwbUndo">되돌리기</button><button id="bUwbSave" class="pri">저장 · 적용</button></div>
+        <div class="small mono" id="uwbInfo" style="margin-top:6px"></div>
+        <div class="small muted">'장비가 계산' 이면 비컨에 저장된 좌표 대신 이 표의 좌표로 위치를 풉니다 — 현장에서 비컨 자리가 바뀌어도 비컨을 USB 로 꽂을 필요가 없습니다. 원점 (0,0) 기준으로 줄자로 재서 넣거나, 세 거리로 채우세요. 역할(원점·X·Y)은 작업영역 사각에 씁니다. 미션 중에는 바꿀 수 없습니다.</div>
+      </div>
       <dl class="kv mono small" id="mmKv"></dl>
       <div class="act small">작업영역은 <b>원점·X·Y 비컨</b>으로 만든 직사각형입니다 (비컨 좌표 그대로). 아직 <b>표시와 안/밖 판정만</b> 합니다 — 자율주행 울타리(작업 좌표)로 넘기는 정렬은 다음 단계입니다.</div>
     </div>
@@ -590,7 +602,42 @@ function drawBeacons(){const cv=$('bcCv');if(tab!=='area'||!cv.clientWidth||!S)r
     c.fillStyle='#E8EDF2';c.font='11px sans-serif';c.fillText(`장비 ${h.addr} (${h.x.toFixed(2)}, ${h.y.toFixed(2)})`,x+12,y+16);}
   c.fillStyle='#7D8995';c.font='11px sans-serif';c.fillText((PB.name==='uwb'?'UWB 좌표':'비컨 맵 좌표')+' · x → · y ↑ · 격자 0.5 m · 선 = 장비 궤적(2분)',8,f.h-8);
   $('bcRows').innerHTML=st.map(b=>`<tr><td class="mono">${b.addr}</td><td class="mono">${b.x.toFixed(2)}, ${b.y.toFixed(2)}, ${b.z.toFixed(2)}</td><td class="${b.age>10?'st-warn':'st-ok'}">${b.age>10?b.age+'s 전':'정상'}</td></tr>`).join('')||'<tr><td colspan="3" class="muted">고정 비컨 좌표가 아직 안 왔습니다</td></tr>';}
-function rArea(){if(!S)return;bcSegSync();drawBeacons();$('waJson').textContent=JSON.stringify(S.work_area||{},null,1).slice(0,1500)||'–';$('auJson').textContent=JSON.stringify(S.autonomy||{},null,1).slice(0,1500)||'–';
+/* UWB 좌표 편집 (2026-12-20, B안) */
+let uwbEdit=false,uwbMode=null;
+const num=v=>{const x=parseFloat(v);return Number.isFinite(x)?x:null;};
+function uwbMark(){uwbEdit=true;}
+function rUwbCfg(){const U=S.uwb,PB=pickB();$('uwbCfg').hidden=!(U&&PB.name==='uwb');if($('uwbCfg').hidden)return;
+  const mode=uwbMode||U.mode||'tag';document.querySelectorAll('[data-um]').forEach(b=>b.classList.toggle('on',b.dataset.um===mode));
+  const so=U.solve||{};
+  $('uwbInfo').innerHTML=(U.mode==='self'?`지금: <b>장비가 계산</b> · 잔차 ${so.res_m??'–'} m · 높이차 ${so.dz??'–'} m (${so.dz_auto?'자동':'지정'}) · 쓴 비컨 ${(so.used||[]).join(', ')||'–'}${so.dropped?` · 뺀 비컨 ${so.dropped}`:''} · 튄 거리 버림 ${so.n_range_rej??0}${so.fw_pos?` · 비컨 계산값 (${(+so.fw_pos.x).toFixed(2)}, ${(+so.fw_pos.y).toFixed(2)})`:''}`:'지금: <b>비컨이 계산</b> (비컨에 저장된 좌표 사용)')+(uwbEdit?' · <span class="st-warn">편집 중 — 저장해야 적용</span>':'');
+  if(uwbEdit)return;
+  const roles=U.roles||[];const R=a=>roles[0]===a?'o':roles[1]===a?'x':roles[2]===a?'y':'';
+  const f=v=>v==null?'':(+v).toFixed(3);
+  $('uwbRows').innerHTML=(U.anchors_all||[]).map(a=>`<tr data-addr="${esc(a.addr)}"><td class="mono">${esc(a.addr)}${a.cfg===false?' <span class="st-warn small">좌표 없음</span>':''}</td>
+    <td><input type="number" step="0.01" data-k="x" value="${f(a.x)}"></td><td><input type="number" step="0.01" data-k="y" value="${f(a.y)}"></td><td><input type="number" step="0.01" data-k="z" value="${f(a.z)}"></td>
+    <td><select data-k="r"><option value="">–</option><option value="o"${R(a.addr)==='o'?' selected':''}>원점</option><option value="x"${R(a.addr)==='x'?' selected':''}>X</option><option value="y"${R(a.addr)==='y'?' selected':''}>Y</option></select></td>
+    <td class="mono small">${a.range!=null?(+a.range).toFixed(2)+' m':(a.age!=null&&a.age<10?'':'<span class="muted">안 보임</span>')}</td></tr>`).join('')||'<tr><td colspan="6" class="muted">비컨이 아직 안 보입니다</td></tr>';
+  $('uwbRows').querySelectorAll('input,select').forEach(e=>{e.oninput=uwbMark;e.onchange=uwbMark;});
+  if(U.mode==='self'&&so.dz_auto===false&&document.activeElement!==$('uwbDz'))$('uwbDz').value=so.dz??'';}
+document.querySelectorAll('[data-um]').forEach(b=>b.onclick=()=>{uwbMode=b.dataset.um;uwbMark();rUwbCfg();});
+['dOX','dOY','dXY','uwbDz'].forEach(id=>$(id).oninput=uwbMark);
+$('bUwbUndo').onclick=()=>{uwbEdit=false;uwbMode=null;rUwbCfg();};
+$('bUwb3').onclick=()=>{const a=num($('dOX').value),b=num($('dOY').value),c=num($('dXY').value);
+  if(!(a>0&&b>0&&c>0)){toast('세 거리를 모두 넣으세요','bad');return;}
+  const yx=(a*a+b*b-c*c)/(2*a),yy2=b*b-yx*yx;if(yy2<=0){toast('세 거리로 삼각형이 안 됩니다 — 값을 확인하세요','bad');return;}
+  const P={o:[0,0],x:[a,0],y:[yx,Math.sqrt(yy2)]};let n=0;
+  $('uwbRows').querySelectorAll('tr[data-addr]').forEach(tr=>{const r=tr.querySelector('[data-k=r]').value;if(P[r]){tr.querySelector('[data-k=x]').value=P[r][0].toFixed(3);tr.querySelector('[data-k=y]').value=P[r][1].toFixed(3);if(tr.querySelector('[data-k=z]').value==='')tr.querySelector('[data-k=z]').value='0.000';n++;}});
+  if(n<3){toast('먼저 역할(원점·X·Y)을 고르세요','bad');return;}uwbMark();toast('좌표를 채웠습니다 — 저장해야 적용됩니다','ok');rUwbCfg();};
+$('bUwbSave').onclick=async()=>{const an={},roles={};let bad='';
+  $('uwbRows').querySelectorAll('tr[data-addr]').forEach(tr=>{const a=tr.dataset.addr,v=['x','y','z'].map(k=>tr.querySelector(`[data-k=${k}]`).value);const r=tr.querySelector('[data-k=r]').value;
+    if(v[0]===''&&v[1]==='')return;const n3=v.map(t=>t===''?0:num(t));if(n3.some(t=>t==null)){bad=a;return;}an[a]=n3;if(r){if(roles[r])bad=`역할 ${r} 중복`;roles[r]=a;}});
+  if(bad){toast('좌표 확인: '+bad,'bad');return;}
+  const mode=uwbMode||(S.uwb||{}).mode||'tag';
+  if(mode==='self'&&Object.keys(an).length<3){toast('장비가 계산하려면 비컨 좌표가 3개 이상 필요합니다','bad');return;}
+  const body={mode,anchors:an,dz:$('uwbDz').value===''?null:num($('uwbDz').value)};
+  if(roles.o&&roles.x&&roles.y)body.roles=[roles.o,roles.x,roles.y];else if(Object.keys(roles).length){toast('역할은 원점·X·Y 셋 다 고르세요','bad');return;}
+  if(await cmd('uwb/config',body,'UWB 설정을 적용했습니다')){uwbEdit=false;uwbMode=null;}};
+function rArea(){if(!S)return;bcSegSync();drawBeacons();rUwbCfg();$('waJson').textContent=JSON.stringify(S.work_area||{},null,1).slice(0,1500)||'–';$('auJson').textContent=JSON.stringify(S.autonomy||{},null,1).slice(0,1500)||'–';
   const PB=pickB(),uw=PB.name==='uwb',mm=uw?((S.uwb||{}).status||{}):(S.marvelmind||{}),hh=PB.B.hedge,ar=PB.B.area;$('mmKv').innerHTML=`<dt>측위 수단</dt><dd>${uw?'UWB (DWM1001)':'Marvelmind'}${(bcSrc||S.beacon_source||'auto')==='auto'?' · 자동 선택':''}</dd><dt>작업영역</dt><dd class="${!ar?'st-warn':ar.inside===false?'st-bad':'st-ok'}">${ar?`${ar.lx.toFixed(2)} × ${ar.ly.toFixed(2)} m (원점 ${ar.origin} · X ${ar.x} · Y ${ar.y}${Math.abs(ar.skew_deg)>=1?` · Y 비컨 ${ar.skew_deg}° 어긋남`:''}) · 장비 ${ar.inside==null?'위치 없음':ar.inside?`안 (${ar.uv[0].toFixed(2)}, ${ar.uv[1].toFixed(2)})`:`밖 (${ar.uv[0].toFixed(2)}, ${ar.uv[1].toFixed(2)})`}`:'원점·X·Y 비컨 좌표가 아직 다 안 왔습니다'}</dd><dt>장비 비컨</dt><dd class="${hh&&hh.ok&&hh.age<2?'st-ok':'st-bad'}">${hh?`${hh.addr}${isNaN(hh.addr)?'':'번'}${hh.qf!=null?` · 품질 ${hh.qf}`:''} · ${hh.ok?'유효':'무효(가림?)'} · ${hh.hz} Hz · ${hh.age}s 전 · 무효 ${(hh.bad_frac*100).toFixed(0)}%`:'신호 없음'}</dd><dt>브리지</dt><dd class="${mm.ok?'st-ok':'st-warn'}">${mm.ok===undefined?'노드 없음':mm.ok?'정상':'끊김'} · ${mm.rate_hz??'–'} Hz · 버림 ${mm.n_dropped??'–'}</dd>`;}
 
 /* ---------- 모니터링 ---------- */
